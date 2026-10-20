@@ -828,12 +828,17 @@ always available. Unless explicitly noted otherwise, all variables are read-only
 .. data:: float_repr_style
 
    A string indicating how the :func:`repr` function behaves for
-   floats.  If the string has value ``'short'`` then for a finite
-   float ``x``, ``repr(x)`` aims to produce the shortest string with the
-   property that ``float(repr(x)) == x``.  Otherwise, it has value
-   ``'legacy'`` and ``repr(x)`` is equivalent to ``format(x, '.17g')``.
+   floats.  The value is always ``'short'``: for a finite float ``x``,
+   ``repr(x)`` produces the shortest string with the property that
+   ``float(repr(x)) == x``.  Before Python 3.16 the value could also be
+   ``'legacy'`` on platforms where the FPU precision could not be
+   controlled, in which case ``repr(x)`` used 17 significant digits as in
+   versions of Python prior to 3.1.
 
    .. versionadded:: 3.1
+
+   .. versionchanged:: 3.16
+      The ``'legacy'`` style no longer exists.
 
 
 .. function:: getallocatedblocks()
