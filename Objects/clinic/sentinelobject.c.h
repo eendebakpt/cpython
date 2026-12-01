@@ -83,14 +83,28 @@ static PyObject *
 sentinel_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
+    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
+    PyObject *name;
+    PyObject *repr = Py_None;
 
     assert(_PyType_CAST(type)->tp_new == sentinel_new);
     /* Make sure the type object is immutable: the generated
      * vectorcall doesn't deal e.g. with users reassigning __init__. */
     assert(PyType_HasFeature(_PyType_CAST(type), Py_TPFLAGS_IMMUTABLETYPE));
-    return sentinel_new_helper(_PyType_CAST(type), args, nargs,
-        kwnames ? PyTuple_GET_SIZE(kwnames) : 0,
-        NULL, kwnames);
+    if (kwnames != NULL || nargs < 1 || nargs > 1) {
+        return sentinel_new_helper(_PyType_CAST(type), args, nargs,
+            kwnames ? PyTuple_GET_SIZE(kwnames) : 0,
+            NULL, kwnames);
+    }
+    if (!PyUnicode_Check(args[0])) {
+        _PyArg_BadArgument("sentinel", "argument 1", "str", args[0]);
+        goto exit;
+    }
+    name = args[0];
+    return_value = sentinel_new_impl(_PyType_CAST(type), name, repr);
+
+exit:
+    return return_value;
 }
-/*[clinic end generated code: output=388b220fe03ae62c input=a9049054013a1b77]*/
+/*[clinic end generated code: output=06523e45d661f3cd input=a9049054013a1b77]*/

@@ -191,15 +191,24 @@ static PyObject *
 contextvar_tp_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
+    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
+    PyObject *name;
+    PyObject *def = NULL;
 
     assert(_PyType_CAST(type)->tp_new == contextvar_tp_new);
     /* Make sure the type object is immutable: the generated
      * vectorcall doesn't deal e.g. with users reassigning __init__. */
     assert(PyType_HasFeature(_PyType_CAST(type), Py_TPFLAGS_IMMUTABLETYPE));
-    return contextvar_tp_new_helper(_PyType_CAST(type), args, nargs,
-        kwnames ? PyTuple_GET_SIZE(kwnames) : 0,
-        NULL, kwnames);
+    if (kwnames != NULL || nargs < 1 || nargs > 1) {
+        return contextvar_tp_new_helper(_PyType_CAST(type), args, nargs,
+            kwnames ? PyTuple_GET_SIZE(kwnames) : 0,
+            NULL, kwnames);
+    }
+    name = args[0];
+    return_value = contextvar_tp_new_impl(_PyType_CAST(type), name, def);
+
+    return return_value;
 }
 
 PyDoc_STRVAR(_contextvars_ContextVar_get__doc__,
@@ -345,4 +354,4 @@ token_exit(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
 exit:
     return return_value;
 }
-/*[clinic end generated code: output=488efab9f3932fbb input=a9049054013a1b77]*/
+/*[clinic end generated code: output=4453cffc6d65fab7 input=a9049054013a1b77]*/

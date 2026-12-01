@@ -95,27 +95,45 @@ static PyObject *
 _asyncio_Future_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
+    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject *self;
     int _result;
+    PyObject *loop = Py_None;
 
     assert(_PyType_CAST(type)->tp_init == _asyncio_Future___init__);
     /* Make sure the type object is immutable: the generated
      * vectorcall doesn't deal e.g. with users reassigning __init__. */
     assert(PyType_HasFeature(_PyType_CAST(type), Py_TPFLAGS_IMMUTABLETYPE));
+    if (kwnames != NULL || nargs > 0) {
+        self = _PyType_CAST(type)->tp_new(_PyType_CAST(type),
+            (PyObject *)&_Py_SINGLETON(tuple_empty), NULL);
+        if (self == NULL) {
+            return NULL;
+        }
+        _result = _asyncio_Future___init___helper(self, args, nargs,
+            kwnames ? PyTuple_GET_SIZE(kwnames) : 0,
+            NULL, kwnames);
+        if (_result != 0) {
+            Py_DECREF(self);
+            return NULL;
+        }
+        return self;
+    }
     self = _PyType_CAST(type)->tp_new(_PyType_CAST(type),
         (PyObject *)&_Py_SINGLETON(tuple_empty), NULL);
     if (self == NULL) {
-        return NULL;
+        goto exit;
     }
-    _result = _asyncio_Future___init___helper(self, args, nargs,
-        kwnames ? PyTuple_GET_SIZE(kwnames) : 0,
-        NULL, kwnames);
+    _result = _asyncio_Future___init___impl((FutureObj *)self, loop);
     if (_result != 0) {
         Py_DECREF(self);
-        return NULL;
+        goto exit;
     }
-    return self;
+    return_value = self;
+
+exit:
+    return return_value;
 }
 
 PyDoc_STRVAR(_asyncio_Future_result__doc__,
@@ -882,27 +900,50 @@ static PyObject *
 _asyncio_Task_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
+    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject *self;
     int _result;
+    PyObject *coro;
+    PyObject *loop = Py_None;
+    PyObject *name = Py_None;
+    PyObject *context = Py_None;
+    int eager_start = 0;
 
     assert(_PyType_CAST(type)->tp_init == _asyncio_Task___init__);
     /* Make sure the type object is immutable: the generated
      * vectorcall doesn't deal e.g. with users reassigning __init__. */
     assert(PyType_HasFeature(_PyType_CAST(type), Py_TPFLAGS_IMMUTABLETYPE));
+    if (kwnames != NULL || nargs < 1 || nargs > 1) {
+        self = _PyType_CAST(type)->tp_new(_PyType_CAST(type),
+            (PyObject *)&_Py_SINGLETON(tuple_empty), NULL);
+        if (self == NULL) {
+            return NULL;
+        }
+        _result = _asyncio_Task___init___helper(self, args, nargs,
+            kwnames ? PyTuple_GET_SIZE(kwnames) : 0,
+            NULL, kwnames);
+        if (_result != 0) {
+            Py_DECREF(self);
+            return NULL;
+        }
+        return self;
+    }
+    coro = args[0];
     self = _PyType_CAST(type)->tp_new(_PyType_CAST(type),
         (PyObject *)&_Py_SINGLETON(tuple_empty), NULL);
     if (self == NULL) {
-        return NULL;
+        goto exit;
     }
-    _result = _asyncio_Task___init___helper(self, args, nargs,
-        kwnames ? PyTuple_GET_SIZE(kwnames) : 0,
-        NULL, kwnames);
+    _result = _asyncio_Task___init___impl((TaskObj *)self, coro, loop, name, context, eager_start);
     if (_result != 0) {
         Py_DECREF(self);
-        return NULL;
+        goto exit;
     }
-    return self;
+    return_value = self;
+
+exit:
+    return return_value;
 }
 
 static int
@@ -2194,4 +2235,4 @@ _asyncio__clear_caches(PyObject *module, PyObject *Py_UNUSED(ignored))
 
 #define _ASYNCIO_TASK__FUT_WAITER_GETSETDEF {"_fut_waiter", (getter)_asyncio_Task__fut_waiter_get, (setter)NULL, NULL},
 
-/*[clinic end generated code: output=32aeff4f33bb2087 input=a9049054013a1b77]*/
+/*[clinic end generated code: output=132207a717a03cc7 input=a9049054013a1b77]*/

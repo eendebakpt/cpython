@@ -191,15 +191,34 @@ static PyObject *
 complex_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
+    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
+    PyObject *real_pos = NULL;
+    PyObject *imag_pos = NULL;
+    PyObject *r = NULL;
+    PyObject *i = NULL;
 
     assert(_PyType_CAST(type)->tp_new == complex_new);
     /* Make sure the type object is immutable: the generated
      * vectorcall doesn't deal e.g. with users reassigning __init__. */
     assert(PyType_HasFeature(_PyType_CAST(type), Py_TPFLAGS_IMMUTABLETYPE));
-    return complex_new_helper(_PyType_CAST(type), args, nargs,
-        kwnames ? PyTuple_GET_SIZE(kwnames) : 0,
-        NULL, kwnames);
+    if (kwnames != NULL || nargs > 2) {
+        return complex_new_helper(_PyType_CAST(type), args, nargs,
+            kwnames ? PyTuple_GET_SIZE(kwnames) : 0,
+            NULL, kwnames);
+    }
+    if (nargs < 1) {
+        goto skip_optional;
+    }
+    real_pos = args[0];
+    if (nargs < 2) {
+        goto skip_optional;
+    }
+    imag_pos = args[1];
+skip_optional:
+    return_value = complex_new_impl(_PyType_CAST(type), real_pos, imag_pos, r, i);
+
+    return return_value;
 }
 
 PyDoc_STRVAR(complex_from_number__doc__,
@@ -223,4 +242,4 @@ complex_from_number(PyObject *type, PyObject *number)
 
     return return_value;
 }
-/*[clinic end generated code: output=35512ea9996f9935 input=a9049054013a1b77]*/
+/*[clinic end generated code: output=70d5a67ef6fdd1bc input=a9049054013a1b77]*/

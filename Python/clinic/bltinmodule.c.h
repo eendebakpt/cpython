@@ -950,15 +950,30 @@ static PyObject *
 map_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
+    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
+    PyObject *function;
+    PyObject *iterable;
+    PyObject * const *iterables;
+    Py_ssize_t iterables_length;
+    int strict = 0;
 
     assert(_PyType_CAST(type)->tp_new == map_new);
     /* Make sure the type object is immutable: the generated
      * vectorcall doesn't deal e.g. with users reassigning __init__. */
     assert(PyType_HasFeature(_PyType_CAST(type), Py_TPFLAGS_IMMUTABLETYPE));
-    return map_new_helper(_PyType_CAST(type), args, nargs,
-        kwnames ? PyTuple_GET_SIZE(kwnames) : 0,
-        NULL, kwnames);
+    if (kwnames != NULL || nargs < 2) {
+        return map_new_helper(_PyType_CAST(type), args, nargs,
+            kwnames ? PyTuple_GET_SIZE(kwnames) : 0,
+            NULL, kwnames);
+    }
+    function = args[0];
+    iterable = args[1];
+    iterables = args + 2;
+    iterables_length = nargs - 2;
+    return_value = map_new_impl(_PyType_CAST(type), function, iterable, iterables, iterables_length, strict);
+
+    return return_value;
 }
 
 PyDoc_STRVAR(builtin_setattr__doc__,
@@ -1755,14 +1770,25 @@ static PyObject *
 zip_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
+    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
+    PyObject * const *iterables;
+    Py_ssize_t iterables_length;
+    int strict = 0;
 
     assert(_PyType_CAST(type)->tp_new == zip_new);
     /* Make sure the type object is immutable: the generated
      * vectorcall doesn't deal e.g. with users reassigning __init__. */
     assert(PyType_HasFeature(_PyType_CAST(type), Py_TPFLAGS_IMMUTABLETYPE));
-    return zip_new_helper(_PyType_CAST(type), args, nargs,
-        kwnames ? PyTuple_GET_SIZE(kwnames) : 0,
-        NULL, kwnames);
+    if (kwnames != NULL) {
+        return zip_new_helper(_PyType_CAST(type), args, nargs,
+            kwnames ? PyTuple_GET_SIZE(kwnames) : 0,
+            NULL, kwnames);
+    }
+    iterables = args;
+    iterables_length = nargs;
+    return_value = zip_new_impl(_PyType_CAST(type), iterables, iterables_length, strict);
+
+    return return_value;
 }
-/*[clinic end generated code: output=26ee4ad6d2521b8a input=a9049054013a1b77]*/
+/*[clinic end generated code: output=76435c157377a1f0 input=a9049054013a1b77]*/
