@@ -156,6 +156,36 @@
 #  define LEAVE_TRACING() tracing_mode = 0
 #endif
 
+/* Tier one only, after next_instr has skipped the call's inline cache.
+ * GET_AWAITABLE is never specialized. After an awaited call, it is never
+ * instrumented with INSTRUMENTED_LINE; with INSTRUCTION events on, the call
+ * is not lazy. */
+#define IS_AWAITED_CALL() \
+    (next_instr->op.code == GET_AWAITABLE && \
+     (next_instr->op.arg & GET_AWAITABLE_AWAITED_CALL))
+
+/* The JIT recorder expects the regular path, and coroutine origin tracking
+ * captures the origin when the object is created. */
+#if _Py_TIER2
+#  define LAZY_CORO_ALLOWED() (!IS_JIT_TRACING())
+#else
+#  define LAZY_CORO_ALLOWED() 1
+#endif
+
+/* The lazy_outcome of a lazily run body that returned. */
+#define LAZY_CORO_RETURNED PyStackRef_TagInt(0)
+
+#define MAYBE_START_LAZY_CORO(FRAME) \
+    do { \
+        _PyInterpreterFrame *lazy_frame_ = (FRAME); \
+        if ((_PyFrame_GetCode(lazy_frame_)->co_flags & CO_COROUTINE) && \
+            tstate->coroutine_origin_tracking_depth == 0 && \
+            LAZY_CORO_ALLOWED()) \
+        { \
+            lazy_frame_->lazy_coro = LAZY_CORO_REQUESTED; \
+        } \
+    } while (0)
+
 #if _Py_TIER2
 #define STOP_TRACING() \
     do { \
@@ -598,6 +628,176 @@ gen_try_set_executing(PyGenObject *gen)
     }
     return false;
 }
+
+// BINARY_OP_INPLACE helpers (tier 1).
+// MSVC does not inline Py_REFCNT() inside the eval loop, so read the field
+// directly in the default build.
+#ifdef Py_GIL_DISABLED
+#  define BINARY_OP_INPLACE_IS_UNIQUE(o) _PyObject_IsUniquelyReferenced(o)
+#else
+#  define BINARY_OP_INPLACE_IS_UNIQUE(o) ((o)->ob_refcnt == 1)
+#endif
+
+// One case of the kind switch: mutate TGT_O in place, hand TGT back as the
+// result and release the other operand.
+#define BINARY_OP_INPLACE_FLOAT_CASE(KIND, TGT_O, TGT, OTH, OP, TARGET)    \
+    case KIND:                                                            \
+        ((PyFloatObject *)(TGT_O))->ob_fval =                             \
+            ((PyFloatObject *)_left_o)->ob_fval OP                        \
+            ((PyFloatObject *)_right_o)->ob_fval;                         \
+        (TARGET) = (TGT);                                                 \
+        PyStackRef_CLOSE_SPECIALIZED((OTH), _PyFloat_ExactDealloc);       \
+        break;
+
+// Float true division: a zero divisor raises, nothing is mutated.
+#define BINARY_OP_INPLACE_TRUEDIV_CASE(KIND, TGT_O, TGT, OTH, TARGET, ZDIV) \
+    case KIND: {                                                          \
+        double _divisor = ((PyFloatObject *)_right_o)->ob_fval;           \
+        if (_divisor == 0.0) {                                            \
+            (ZDIV) = 1;                                                   \
+            break;                                                        \
+        }                                                                 \
+        ((PyFloatObject *)(TGT_O))->ob_fval =                             \
+            ((PyFloatObject *)_left_o)->ob_fval / _divisor;               \
+        (TARGET) = (TGT);                                                 \
+        PyStackRef_CLOSE_SPECIALIZED((OTH), _PyFloat_ExactDealloc);       \
+        break;                                                            \
+    }
+
+// Compact int value without the helper call MSVC would emit for
+// _PyLong_CompactValue inside the eval loop.
+#define BINARY_OP_INPLACE_COMPACT_VALUE(o)                                \
+    ((Py_ssize_t)(1 - (Py_ssize_t)(((PyLongObject *)(o))->long_value.lv_tag & SIGN_MASK)) \
+     * (Py_ssize_t)((PyLongObject *)(o))->long_value.ob_digit[0])
+
+// Compact int op: the result must stay a single digit and must not be a
+// small int (those are canonical immortal objects). Otherwise decline and
+// let the generic instruction allocate.
+#define BINARY_OP_INPLACE_INT_CASE(KIND, TGT_O, TGT, OTH, OP, TARGET, OK)  \
+    case KIND: {                                                          \
+        Py_ssize_t _ires = BINARY_OP_INPLACE_COMPACT_VALUE(_left_o) OP    \
+                           BINARY_OP_INPLACE_COMPACT_VALUE(_right_o);     \
+        if (_PY_IS_SMALL_INT(_ires)                                       \
+            || (twodigits)((stwodigits)_ires) + PyLong_MASK               \
+                >= (twodigits)PyLong_MASK + PyLong_BASE) {                \
+            (OK) = 0;                                                     \
+            break;                                                        \
+        }                                                                 \
+        ((PyLongObject *)(TGT_O))->long_value.lv_tag =                    \
+            TAG_FROM_SIGN_AND_SIZE(_ires < 0 ? -1 : 1, 1);                \
+        ((PyLongObject *)(TGT_O))->long_value.ob_digit[0] =               \
+            (digit)(_ires < 0 ? -_ires : _ires);                          \
+        (TARGET) = (TGT);                                                 \
+        PyStackRef_CLOSE_SPECIALIZED((OTH), _PyLong_ExactDealloc);        \
+        break;                                                            \
+    }
+
+#define BINARY_OP_INPLACE_SWITCH(kind, left, right, TARGET, OK, ZDIV)      \
+    do {                                                                  \
+        PyObject *_left_o = PyStackRef_AsPyObjectBorrow(left);            \
+        PyObject *_right_o = PyStackRef_AsPyObjectBorrow(right);          \
+        switch (kind) {                                                   \
+        BINARY_OP_INPLACE_FLOAT_CASE(INPLACE_FLOAT_ADD_L, _left_o, left, right, +, TARGET)  \
+        BINARY_OP_INPLACE_FLOAT_CASE(INPLACE_FLOAT_ADD_R, _right_o, right, left, +, TARGET) \
+        BINARY_OP_INPLACE_FLOAT_CASE(INPLACE_FLOAT_SUB_L, _left_o, left, right, -, TARGET)  \
+        BINARY_OP_INPLACE_FLOAT_CASE(INPLACE_FLOAT_SUB_R, _right_o, right, left, -, TARGET) \
+        BINARY_OP_INPLACE_FLOAT_CASE(INPLACE_FLOAT_MUL_L, _left_o, left, right, *, TARGET)  \
+        BINARY_OP_INPLACE_FLOAT_CASE(INPLACE_FLOAT_MUL_R, _right_o, right, left, *, TARGET) \
+        BINARY_OP_INPLACE_TRUEDIV_CASE(INPLACE_FLOAT_TRUEDIV_L, _left_o, left, right, TARGET, ZDIV)  \
+        BINARY_OP_INPLACE_TRUEDIV_CASE(INPLACE_FLOAT_TRUEDIV_R, _right_o, right, left, TARGET, ZDIV) \
+        BINARY_OP_INPLACE_INT_CASE(INPLACE_INT_ADD_L, _left_o, left, right, +, TARGET, OK)  \
+        BINARY_OP_INPLACE_INT_CASE(INPLACE_INT_ADD_R, _right_o, right, left, +, TARGET, OK) \
+        BINARY_OP_INPLACE_INT_CASE(INPLACE_INT_SUB_L, _left_o, left, right, -, TARGET, OK)  \
+        BINARY_OP_INPLACE_INT_CASE(INPLACE_INT_SUB_R, _right_o, right, left, -, TARGET, OK) \
+        BINARY_OP_INPLACE_INT_CASE(INPLACE_INT_MUL_L, _left_o, left, right, *, TARGET, OK)  \
+        BINARY_OP_INPLACE_INT_CASE(INPLACE_INT_MUL_R, _right_o, right, left, *, TARGET, OK) \
+        default:                                                          \
+            Py_UNREACHABLE();                                             \
+        }                                                                 \
+    } while (0)
+
+// SWITCH_OP: a failed guard re-executes the instruction as its family's
+// generic instruction. The case number shares the counter slot with a miss counter
+// (see SWITCH_OP_MISS_BITS): the generic instruction's ADVANCE_ADAPTIVE_COUNTER
+// counts each miss down and, once the misses run out, the instruction goes
+// back to its adaptive form with a triggering counter so that it
+// re-specializes on the operands that missed -- the same life cycle as an
+// ordinary specialized instruction.
+#ifdef Py_GIL_DISABLED
+#  define SWITCH_OP_FENCE_RELEASE() _Py_atomic_fence_release()
+#else
+#  define SWITCH_OP_FENCE_RELEASE() ((void)0)
+#endif
+
+#define SWITCH_OP_COUNT_MISS(BASE)                                          \
+    do {                                                                  \
+        uint16_t _switch_vb = read_u16(&this_instr[1].cache);               \
+        if (((_switch_vb >> BACKOFF_BITS) & SWITCH_OP_MISS_MASK) == 0) {      \
+            /* Out of misses: back to the adaptive instruction, with its  \
+               counter triggering so that it re-specializes right away   \
+               on the operands that just missed. The opcode goes first:  \
+               another thread that still reads SWITCH_OP must find the   \
+               case number in the counter (see the check in SWITCH_OP). */ \
+            FT_ATOMIC_STORE_UINT8_RELAXED(this_instr->op.code, (BASE));   \
+            SWITCH_OP_FENCE_RELEASE();                                    \
+            FT_ATOMIC_STORE_UINT16_RELAXED(                               \
+                this_instr[1].counter.value_and_backoff,                  \
+                MAKE_VALUE_AND_BACKOFF(0, _switch_vb & BACKOFF_MASK));      \
+        }                                                                 \
+        /* Otherwise the generic instruction runs once and its             \
+           ADVANCE_ADAPTIVE_COUNTER counts the miss down. */              \
+    } while (0)
+
+// Inline form: the cases are in the interpreter loop and re-dispatch.
+#define SWITCH_OP_DEOPT(BASE)                                               \
+    do {                                                                  \
+        SWITCH_OP_COUNT_MISS(BASE);                                       \
+        opcode = (BASE);                                                  \
+        next_instr = this_instr;                                          \
+        PRE_DISPATCH_GOTO();                                              \
+        DISPATCH_GOTO();                                                  \
+    } while (0)
+
+// Outlined form: the cases are functions (generated_switch_op.c.h) that
+// return the next instruction, this_instr to re-dispatch to the generic
+// instruction, or NULL on error, together with the new stack pointer.
+typedef struct {
+    _Py_CODEUNIT *next_instr;
+    _PyStackRef *stack_pointer;
+} _PySwitchOpResult;
+
+#define SWITCH_OP_RETURN(value)                                           \
+    do {                                                                  \
+        _PySwitchOpResult _result = { (value), stack_pointer };           \
+        return _result;                                                   \
+    } while (0)
+
+#define SWITCH_OP_DISPATCH() SWITCH_OP_RETURN(next_instr)
+
+// A case that pushed a frame (DISPATCH_INLINED in bytecodes.c) returns no
+// instruction and no stack pointer: SWITCH_OP then starts the frame that
+// the case made current.
+#define SWITCH_OP_PUSH_FRAME(NEW_FRAME)                                   \
+    do {                                                                  \
+        assert(!IS_PEP523_HOOKED(tstate));                                \
+        _PyFrame_SetStackPointer(frame, stack_pointer);                   \
+        _PyFrame_StackPointerValidate(frame);                             \
+        assert((NEW_FRAME)->previous == frame);                           \
+        tstate->current_frame = (NEW_FRAME);                              \
+        _PySwitchOpResult _result = { NULL, NULL };                       \
+        return _result;                                                   \
+    } while (0)
+
+// A case that entered a frame itself (_PUSH_FRAME in bytecodes.c) returns
+// no instruction, but the stack pointer of the new frame: SWITCH_OP tells
+// it from an error by the change of tstate->current_frame.
+#define SWITCH_OP_ENTER_FRAME() SWITCH_OP_RETURN(NULL)
+
+#define SWITCH_OP_DEOPT_RETURN(BASE)                                        \
+    do {                                                                  \
+        SWITCH_OP_COUNT_MISS(BASE);                                       \
+        SWITCH_OP_RETURN(this_instr);                                     \
+    } while (0)
 
 // Macro for inplace float binary ops (tier 2 only).
 // Mutates the uniquely-referenced TARGET operand in place.

@@ -450,7 +450,40 @@ dummy_func(
             PyStackRef_CLOSE(receiver);
         }
 
-        macro(UNARY_NEGATIVE) = _UNARY_NEGATIVE + POP_TOP;
+        family(UNARY_NEGATIVE, INLINE_CACHE_ENTRIES_UNARY_NEGATIVE) = {
+            UNARY_NEGATIVE_INPLACE,
+        };
+
+        specializing op(_SPECIALIZE_UNARY_NEGATIVE, (counter/1, value -- value)) {
+            #if ENABLE_SPECIALIZATION
+            if (ADAPTIVE_COUNTER_TRIGGERS(counter)) {
+                next_instr = this_instr;
+                _Py_Specialize_UnaryNegative(value, next_instr);
+                DISPATCH_SAME_OPARG();
+            }
+            OPCODE_DEFERRED_INC(UNARY_NEGATIVE);
+            ADVANCE_ADAPTIVE_COUNTER(this_instr[1].counter);
+            #endif  /* ENABLE_SPECIALIZATION */
+        }
+
+        macro(UNARY_NEGATIVE) = _SPECIALIZE_UNARY_NEGATIVE + unused/1 + _UNARY_NEGATIVE + POP_TOP;
+
+        // Negate a uniquely referenced operand in place. `kind` is reserved
+        // for more types; only floats for now.
+        op(_UNARY_NEGATIVE_INPLACE, (kind/1, value -- res)) {
+            (void)kind;
+            assert(kind == UNARY_NEGATIVE_INPLACE_FLOAT);
+            EXIT_IF(!PyStackRef_RefcountOnObject(value));
+            PyObject *val_o = PyStackRef_AsPyObjectBorrow(value);
+            EXIT_IF(!PyFloat_CheckExact(val_o));
+            EXIT_IF(!BINARY_OP_INPLACE_IS_UNIQUE(val_o));
+            STAT_INC(UNARY_NEGATIVE, hit);
+            ((PyFloatObject *)val_o)->ob_fval = -((PyFloatObject *)val_o)->ob_fval;
+            res = value;
+            DEAD(value);
+        }
+
+        switch_op macro(UNARY_NEGATIVE_INPLACE) = unused/1 + _UNARY_NEGATIVE_INPLACE;
 
         op(_UNARY_NEGATIVE, (value -- res, v)) {
             PyObject *res_o = PyNumber_Negative(PyStackRef_AsPyObjectBorrow(value));
@@ -489,6 +522,7 @@ dummy_func(
             TO_BOOL_INT,
             TO_BOOL_LIST,
             TO_BOOL_NONE,
+            TO_BOOL_SIZED,
             TO_BOOL_STR,
         };
 
@@ -513,7 +547,7 @@ dummy_func(
 
         macro(TO_BOOL) = _SPECIALIZE_TO_BOOL + unused/2 + _TO_BOOL;
 
-        inst(TO_BOOL_BOOL, (unused/1, unused/2, value -- value)) {
+        switch_candidate inst(TO_BOOL_BOOL, (unused/1, unused/2, value -- value)) {
             EXIT_IF(!PyStackRef_BoolCheck(value));
             STAT_INC(TO_BOOL, hit);
         }
@@ -526,7 +560,7 @@ dummy_func(
             DEAD(value);
         }
 
-        macro(TO_BOOL_INT) =
+        switch_candidate macro(TO_BOOL_INT) =
             _GUARD_TOS_EXACT_INT + unused/1 + unused/2 + _TO_BOOL_INT + _POP_TOP_INT;
 
         op(_GUARD_NOS_LIST, (nos, unused -- nos, unused)) {
@@ -544,7 +578,7 @@ dummy_func(
             EXIT_IF(!PySlice_Check(o));
         }
 
-        macro(TO_BOOL_LIST) = _GUARD_TOS_LIST + unused/1 + unused/2 + _TO_BOOL_LIST + POP_TOP;
+        switch_candidate macro(TO_BOOL_LIST) = _GUARD_TOS_LIST + unused/1 + unused/2 + _TO_BOOL_LIST + POP_TOP;
 
         op(_TO_BOOL_LIST, (value -- res, v)) {
             PyObject *value_o = PyStackRef_AsPyObjectBorrow(value);
@@ -555,7 +589,7 @@ dummy_func(
             DEAD(value);
         }
 
-        inst(TO_BOOL_NONE, (unused/1, unused/2, value -- res)) {
+        switch_candidate inst(TO_BOOL_NONE, (unused/1, unused/2, value -- res)) {
             // This one is a bit weird, because we expect *some* failures:
             EXIT_IF(!PyStackRef_IsNone(value));
             DEAD(value);
@@ -587,8 +621,26 @@ dummy_func(
             DEAD(value);
         }
 
-        macro(TO_BOOL_STR) =
+        switch_candidate macro(TO_BOOL_STR) =
             _GUARD_TOS_UNICODE + unused/1 + unused/2 + _TO_BOOL_STR + _POP_TOP_UNICODE;
+
+        // One opcode for every type whose truthiness is a Py_ssize_t size
+        // field at a fixed offset: dict and frozendict (ma_used), tuple,
+        // bytes and bytearray (ob_size), set and frozenset (used). `kind`
+        // indexes _PyToBoolSized_Table, which holds the type to guard on
+        // and the offset of the size field.
+        op(_TO_BOOL_SIZED, (kind/1, value -- res)) {
+            PyObject *value_o = PyStackRef_AsPyObjectBorrow(value);
+            const _PyToBoolSizedDescr *d = &_PyToBoolSized_Table[kind];
+            EXIT_IF(Py_TYPE(value_o) != d->type);
+            STAT_INC(TO_BOOL, hit);
+            Py_ssize_t size = FT_ATOMIC_LOAD_SSIZE_RELAXED(
+                *(Py_ssize_t *)((char *)value_o + d->offset));
+            res = size ? PyStackRef_True : PyStackRef_False;
+            PyStackRef_CLOSE(value);
+        }
+
+        switch_op macro(TO_BOOL_SIZED) = unused/1 + _TO_BOOL_SIZED + unused/1;
 
         op(_REPLACE_WITH_TRUE, (value -- res, v)) {
             res = PyStackRef_True;
@@ -596,7 +648,7 @@ dummy_func(
             DEAD(value);
         }
 
-        macro(TO_BOOL_ALWAYS_TRUE) =
+        switch_candidate macro(TO_BOOL_ALWAYS_TRUE) =
             unused/1 +
             _RECORD_TOS_TYPE +
             _GUARD_TYPE_VERSION +
@@ -632,7 +684,16 @@ dummy_func(
             BINARY_OP_SUBSCR_GETITEM,
             BINARY_OP_INPLACE_ADD_UNICODE,
             BINARY_OP_EXTEND,
-        };
+            BINARY_OP_INPLACE,
+            BINARY_OP_TRUEDIV_FLOAT,
+            BINARY_OP_FLOOR_DIVIDE_INT,
+            BINARY_OP_REMAINDER_INT,
+            BINARY_OP_LSHIFT_INT,
+            BINARY_OP_RSHIFT_INT,
+            BINARY_OP_SUBSCR_BYTES_INT,
+            BINARY_OP_SUBSCR_BYTEARRAY_INT,
+
+};
 
         op(_GUARD_NOS_INT, (left, unused -- left, unused)) {
             PyObject *left_o = PyStackRef_AsPyObjectBorrow(left);
@@ -706,13 +767,13 @@ dummy_func(
             INPUTS_DEAD();
         }
 
-        macro(BINARY_OP_MULTIPLY_INT) =
+        switch_candidate macro(BINARY_OP_MULTIPLY_INT) =
             _GUARD_TOS_INT + _GUARD_NOS_INT + unused/5 + _BINARY_OP_MULTIPLY_INT + _POP_TOP_INT + _POP_TOP_INT;
 
-        macro(BINARY_OP_ADD_INT) =
+        switch_candidate macro(BINARY_OP_ADD_INT) =
             _GUARD_TOS_INT + _GUARD_NOS_INT + unused/5 + _BINARY_OP_ADD_INT + _POP_TOP_INT + _POP_TOP_INT;
 
-        macro(BINARY_OP_SUBTRACT_INT) =
+        switch_candidate macro(BINARY_OP_SUBTRACT_INT) =
             _GUARD_TOS_INT + _GUARD_NOS_INT + unused/5 + _BINARY_OP_SUBTRACT_INT + _POP_TOP_INT + _POP_TOP_INT;
 
         // Inplace compact int ops: mutate the uniquely-referenced operand
@@ -842,12 +903,223 @@ dummy_func(
             INPUTS_DEAD();
         }
 
-        macro(BINARY_OP_MULTIPLY_FLOAT) =
+        switch_candidate macro(BINARY_OP_MULTIPLY_FLOAT) =
             _GUARD_TOS_FLOAT + _GUARD_NOS_FLOAT + unused/5 + _BINARY_OP_MULTIPLY_FLOAT + _POP_TOP_FLOAT + _POP_TOP_FLOAT;
-        macro(BINARY_OP_ADD_FLOAT) =
+        switch_candidate macro(BINARY_OP_ADD_FLOAT) =
             _GUARD_TOS_FLOAT + _GUARD_NOS_FLOAT + unused/5 + _BINARY_OP_ADD_FLOAT + _POP_TOP_FLOAT + _POP_TOP_FLOAT;
-        macro(BINARY_OP_SUBTRACT_FLOAT) =
+        switch_candidate macro(BINARY_OP_SUBTRACT_FLOAT) =
             _GUARD_TOS_FLOAT + _GUARD_NOS_FLOAT + unused/5 + _BINARY_OP_SUBTRACT_FLOAT + _POP_TOP_FLOAT + _POP_TOP_FLOAT;
+
+        // In-place binary ops for tier 1. A single opcode: `kind` (a uint16
+        // in the cache, see _PyBinaryOpInplaceKind) selects the operator and
+        // the operand that is mutated. The mutated operand must be an owned
+        // stack reference (not borrowed from a local) to a uniquely
+        // referenced object, which the specializer checks when it picks the
+        // kind and the guard re-checks at runtime.
+        op(_GUARD_BINARY_OP_INPLACE, (kind/1, left, right -- left, right)) {
+            _PyStackRef target = (kind & 1) ? right : left;
+            EXIT_IF(!PyStackRef_RefcountOnObject(target));
+            PyObject *left_o = PyStackRef_AsPyObjectBorrow(left);
+            PyObject *right_o = PyStackRef_AsPyObjectBorrow(right);
+            if (kind < INPLACE_FIRST_INT_KIND) {
+                EXIT_IF(!PyFloat_CheckExact(left_o));
+                EXIT_IF(!PyFloat_CheckExact(right_o));
+            }
+            else {
+                EXIT_IF(!_PyLong_CheckExactAndCompact(left_o));
+                EXIT_IF(!_PyLong_CheckExactAndCompact(right_o));
+            }
+            EXIT_IF(!BINARY_OP_INPLACE_IS_UNIQUE(PyStackRef_AsPyObjectBorrow(target)));
+        }
+
+        op(_BINARY_OP_INPLACE, (kind/1, left, right -- res)) {
+            _PyStackRef target;
+            int inplace_ok = 1;
+            int zero_division = 0;
+            // The switch lives in ceval_macros.h: the DSL does not accept
+            // switch statements. It mutates the target in place and closes
+            // the other operand.
+            BINARY_OP_INPLACE_SWITCH(kind, left, right, target, inplace_ok, zero_division);
+            // A compact int result that is a small int or needs more than
+            // one digit: nothing was mutated, use the generic instruction.
+            DEOPT_IF(!inplace_ok);
+            if (zero_division) {
+                PyErr_SetString(PyExc_ZeroDivisionError, "division by zero");
+                ERROR_NO_POP();
+            }
+            STAT_INC(BINARY_OP, hit);
+            res = target;
+            INPUTS_DEAD();
+        }
+
+        switch_op macro(BINARY_OP_INPLACE) =
+            unused/1 + _GUARD_BINARY_OP_INPLACE + rewind/-1 + _BINARY_OP_INPLACE + unused/3;
+
+        // Float true division (tier 1 counterpart of the tier 2 uop above,
+        // for operands that are not uniquely referenced).
+        switch_op macro(BINARY_OP_TRUEDIV_FLOAT) =
+            _GUARD_TOS_FLOAT + _GUARD_NOS_FLOAT + unused/5 + _BINARY_OP_TRUEDIV_FLOAT + _POP_TOP_FLOAT + _POP_TOP_FLOAT;
+
+        // Compact int floor division and remainder (Python semantics: the
+        // result takes the sign of the divisor). A zero divisor deopts.
+        op(_BINARY_OP_FLOOR_DIVIDE_INT, (left, right -- res, l, r)) {
+            PyObject *left_o = PyStackRef_AsPyObjectBorrow(left);
+            PyObject *right_o = PyStackRef_AsPyObjectBorrow(right);
+            assert(PyLong_CheckExact(left_o));
+            assert(PyLong_CheckExact(right_o));
+            EXIT_IF(!_PyLong_BothAreCompact((PyLongObject *)left_o, (PyLongObject *)right_o));
+            Py_ssize_t a = _PyLong_CompactValue((PyLongObject *)left_o);
+            Py_ssize_t b = _PyLong_CompactValue((PyLongObject *)right_o);
+            EXIT_IF(b == 0);
+            Py_ssize_t q = a / b;
+            if ((a % b != 0) && ((a < 0) != (b < 0))) {
+                q--;
+            }
+            STAT_INC(BINARY_OP, hit);
+            PyObject *res_o = PyLong_FromSsize_t(q);
+            if (res_o == NULL) {
+                ERROR_NO_POP();
+            }
+            res = PyStackRef_FromPyObjectSteal(res_o);
+            l = left;
+            r = right;
+            INPUTS_DEAD();
+        }
+
+        switch_op macro(BINARY_OP_FLOOR_DIVIDE_INT) =
+            _GUARD_TOS_INT + _GUARD_NOS_INT + unused/5 + _BINARY_OP_FLOOR_DIVIDE_INT + _POP_TOP_INT + _POP_TOP_INT;
+
+        op(_BINARY_OP_REMAINDER_INT, (left, right -- res, l, r)) {
+            PyObject *left_o = PyStackRef_AsPyObjectBorrow(left);
+            PyObject *right_o = PyStackRef_AsPyObjectBorrow(right);
+            assert(PyLong_CheckExact(left_o));
+            assert(PyLong_CheckExact(right_o));
+            EXIT_IF(!_PyLong_BothAreCompact((PyLongObject *)left_o, (PyLongObject *)right_o));
+            Py_ssize_t a = _PyLong_CompactValue((PyLongObject *)left_o);
+            Py_ssize_t b = _PyLong_CompactValue((PyLongObject *)right_o);
+            EXIT_IF(b == 0);
+            Py_ssize_t m = a % b;
+            if (m != 0 && ((m < 0) != (b < 0))) {
+                m += b;
+            }
+            STAT_INC(BINARY_OP, hit);
+            PyObject *res_o = PyLong_FromSsize_t(m);
+            if (res_o == NULL) {
+                ERROR_NO_POP();
+            }
+            res = PyStackRef_FromPyObjectSteal(res_o);
+            l = left;
+            r = right;
+            INPUTS_DEAD();
+        }
+
+        switch_op macro(BINARY_OP_REMAINDER_INT) =
+            _GUARD_TOS_INT + _GUARD_NOS_INT + unused/5 + _BINARY_OP_REMAINDER_INT + _POP_TOP_INT + _POP_TOP_INT;
+
+        // Compact int shifts. A left shift by more than 32 bits, or by a
+        // negative count, deopts; the product below cannot overflow since
+        // a compact value has at most 30 significant bits.
+        op(_BINARY_OP_LSHIFT_INT, (left, right -- res, l, r)) {
+            PyObject *left_o = PyStackRef_AsPyObjectBorrow(left);
+            PyObject *right_o = PyStackRef_AsPyObjectBorrow(right);
+            assert(PyLong_CheckExact(left_o));
+            assert(PyLong_CheckExact(right_o));
+            EXIT_IF(!_PyLong_BothAreCompact((PyLongObject *)left_o, (PyLongObject *)right_o));
+            Py_ssize_t a = _PyLong_CompactValue((PyLongObject *)left_o);
+            Py_ssize_t b = _PyLong_CompactValue((PyLongObject *)right_o);
+            EXIT_IF((size_t)b > 32 || sizeof(Py_ssize_t) < 8);
+            STAT_INC(BINARY_OP, hit);
+            PyObject *res_o = PyLong_FromSsize_t(a * ((Py_ssize_t)1 << b));
+            if (res_o == NULL) {
+                ERROR_NO_POP();
+            }
+            res = PyStackRef_FromPyObjectSteal(res_o);
+            l = left;
+            r = right;
+            INPUTS_DEAD();
+        }
+
+        switch_op macro(BINARY_OP_LSHIFT_INT) =
+            _GUARD_TOS_INT + _GUARD_NOS_INT + unused/5 + _BINARY_OP_LSHIFT_INT + _POP_TOP_INT + _POP_TOP_INT;
+
+        op(_BINARY_OP_RSHIFT_INT, (left, right -- res, l, r)) {
+            PyObject *left_o = PyStackRef_AsPyObjectBorrow(left);
+            PyObject *right_o = PyStackRef_AsPyObjectBorrow(right);
+            assert(PyLong_CheckExact(left_o));
+            assert(PyLong_CheckExact(right_o));
+            EXIT_IF(!_PyLong_BothAreCompact((PyLongObject *)left_o, (PyLongObject *)right_o));
+            Py_ssize_t a = _PyLong_CompactValue((PyLongObject *)left_o);
+            Py_ssize_t b = _PyLong_CompactValue((PyLongObject *)right_o);
+            EXIT_IF(b < 0);
+            Py_ssize_t shifted;
+            if (b >= (Py_ssize_t)(8 * sizeof(Py_ssize_t) - 1)) {
+                shifted = a < 0 ? -1 : 0;
+            }
+            else {
+                shifted = Py_ARITHMETIC_RIGHT_SHIFT(Py_ssize_t, a, b);
+            }
+            STAT_INC(BINARY_OP, hit);
+            PyObject *res_o = PyLong_FromSsize_t(shifted);
+            if (res_o == NULL) {
+                ERROR_NO_POP();
+            }
+            res = PyStackRef_FromPyObjectSteal(res_o);
+            l = left;
+            r = right;
+            INPUTS_DEAD();
+        }
+
+        switch_op macro(BINARY_OP_RSHIFT_INT) =
+            _GUARD_TOS_INT + _GUARD_NOS_INT + unused/5 + _BINARY_OP_RSHIFT_INT + _POP_TOP_INT + _POP_TOP_INT;
+
+        // bytes[int] and bytearray[int]: the byte as a small int.
+        op(_GUARD_NOS_BYTES, (nos, unused -- nos, unused)) {
+            PyObject *o = PyStackRef_AsPyObjectBorrow(nos);
+            EXIT_IF(!PyBytes_CheckExact(o));
+        }
+
+        op(_GUARD_NOS_BYTEARRAY, (nos, unused -- nos, unused)) {
+            PyObject *o = PyStackRef_AsPyObjectBorrow(nos);
+            EXIT_IF(!PyByteArray_CheckExact(o));
+        }
+
+        op(_BINARY_OP_SUBSCR_BYTES_INT, (bytes_st, sub_st -- res, b, i)) {
+            PyObject *sub = PyStackRef_AsPyObjectBorrow(sub_st);
+            PyObject *bytes = PyStackRef_AsPyObjectBorrow(bytes_st);
+            assert(PyLong_CheckExact(sub));
+            assert(PyBytes_CheckExact(bytes));
+            EXIT_IF(!_PyLong_IsNonNegativeCompact((PyLongObject*)sub));
+            Py_ssize_t index = ((PyLongObject*)sub)->long_value.ob_digit[0];
+            EXIT_IF(PyBytes_GET_SIZE(bytes) <= index);
+            STAT_INC(BINARY_OP, hit);
+            PyObject *res_o = _PyLong_FromUnsignedChar((unsigned char)PyBytes_AS_STRING(bytes)[index]);
+            b = bytes_st;
+            i = sub_st;
+            INPUTS_DEAD();
+            res = PyStackRef_FromPyObjectBorrow(res_o);
+        }
+
+        switch_op macro(BINARY_OP_SUBSCR_BYTES_INT) =
+            _GUARD_TOS_INT + _GUARD_NOS_BYTES + unused/5 + _BINARY_OP_SUBSCR_BYTES_INT + _POP_TOP_INT + POP_TOP;
+
+        op(_BINARY_OP_SUBSCR_BYTEARRAY_INT, (ba_st, sub_st -- res, b, i)) {
+            PyObject *sub = PyStackRef_AsPyObjectBorrow(sub_st);
+            PyObject *ba = PyStackRef_AsPyObjectBorrow(ba_st);
+            assert(PyLong_CheckExact(sub));
+            assert(PyByteArray_CheckExact(ba));
+            EXIT_IF(!_PyLong_IsNonNegativeCompact((PyLongObject*)sub));
+            Py_ssize_t index = ((PyLongObject*)sub)->long_value.ob_digit[0];
+            EXIT_IF(PyByteArray_GET_SIZE(ba) <= index);
+            STAT_INC(BINARY_OP, hit);
+            PyObject *res_o = _PyLong_FromUnsignedChar((unsigned char)PyByteArray_AS_STRING(ba)[index]);
+            b = ba_st;
+            i = sub_st;
+            INPUTS_DEAD();
+            res = PyStackRef_FromPyObjectBorrow(res_o);
+        }
+
+        switch_op macro(BINARY_OP_SUBSCR_BYTEARRAY_INT) =
+            _GUARD_TOS_INT + _GUARD_NOS_BYTEARRAY + unused/5 + _BINARY_OP_SUBSCR_BYTEARRAY_INT + _POP_TOP_INT + POP_TOP;
 
         // Inplace float ops: mutate the uniquely-referenced left operand
         // instead of allocating a new float. Tier 2 only.
@@ -904,7 +1176,7 @@ dummy_func(
 
         // Float true division --- not specialized at tier 1, emitted by the
         // tier 2 optimizer when both operands are known floats.
-        tier2 op(_BINARY_OP_TRUEDIV_FLOAT, (left, right -- res, l, r)) {
+        op(_BINARY_OP_TRUEDIV_FLOAT, (left, right -- res, l, r)) {
             PyObject *left_o = PyStackRef_AsPyObjectBorrow(left);
             PyObject *right_o = PyStackRef_AsPyObjectBorrow(right);
             assert(PyFloat_CheckExact(left_o));
@@ -966,7 +1238,7 @@ dummy_func(
             INPUTS_DEAD();
         }
 
-        macro(BINARY_OP_ADD_UNICODE) =
+        switch_candidate macro(BINARY_OP_ADD_UNICODE) =
             _GUARD_TOS_UNICODE + _GUARD_NOS_UNICODE + unused/5 + _BINARY_OP_ADD_UNICODE + _POP_TOP_UNICODE + _POP_TOP_UNICODE;
 
         // This is a subtle one. We write NULL to the local
@@ -1139,7 +1411,7 @@ dummy_func(
 
         macro(STORE_SLICE) = _SPECIALIZE_STORE_SLICE + _STORE_SLICE;
 
-        macro(BINARY_OP_SUBSCR_LIST_INT) =
+        switch_candidate macro(BINARY_OP_SUBSCR_LIST_INT) =
             _GUARD_TOS_INT + _GUARD_NOS_LIST + unused/5 + _BINARY_OP_SUBSCR_LIST_INT + _POP_TOP_INT + POP_TOP;
 
         op(_BINARY_OP_SUBSCR_LIST_INT, (list_st, sub_st -- res, ls, ss)) {
@@ -1169,7 +1441,7 @@ dummy_func(
             INPUTS_DEAD();
         }
 
-        macro(BINARY_OP_SUBSCR_LIST_SLICE) =
+        switch_candidate macro(BINARY_OP_SUBSCR_LIST_SLICE) =
             _GUARD_TOS_SLICE + _GUARD_NOS_LIST + unused/5 + _BINARY_OP_SUBSCR_LIST_SLICE + POP_TOP + POP_TOP;
 
         op(_BINARY_OP_SUBSCR_LIST_SLICE, (list_st, sub_st -- res, ls, ss)) {
@@ -1190,7 +1462,7 @@ dummy_func(
             INPUTS_DEAD();
         }
 
-        macro(BINARY_OP_SUBSCR_STR_INT) =
+        switch_candidate macro(BINARY_OP_SUBSCR_STR_INT) =
             _GUARD_TOS_INT + _GUARD_NOS_COMPACT_ASCII + unused/5 + _BINARY_OP_SUBSCR_STR_INT + _POP_TOP_INT + _POP_TOP_UNICODE;
 
         op(_BINARY_OP_SUBSCR_STR_INT, (str_st, sub_st -- res, s, i)) {
@@ -1212,7 +1484,7 @@ dummy_func(
             res = PyStackRef_FromPyObjectBorrow(res_o);
         }
 
-        macro(BINARY_OP_SUBSCR_USTR_INT) =
+        switch_candidate macro(BINARY_OP_SUBSCR_USTR_INT) =
             _GUARD_TOS_INT + _GUARD_NOS_UNICODE + unused/5 + _BINARY_OP_SUBSCR_USTR_INT + _POP_TOP_INT + _POP_TOP_UNICODE;
 
         op(_BINARY_OP_SUBSCR_USTR_INT, (str_st, sub_st -- res, s, i)) {
@@ -1245,7 +1517,7 @@ dummy_func(
             EXIT_IF(!PyTuple_CheckExact(o));
         }
 
-        macro(BINARY_OP_SUBSCR_TUPLE_INT) =
+        switch_candidate macro(BINARY_OP_SUBSCR_TUPLE_INT) =
             _GUARD_TOS_INT +
             _GUARD_NOS_TUPLE +
             _GUARD_BINARY_OP_SUBSCR_TUPLE_INT_BOUNDS +
@@ -1312,7 +1584,7 @@ dummy_func(
             EXIT_IF(!PyFrozenDict_CheckExact(o));
         }
 
-        macro(BINARY_OP_SUBSCR_DICT) =
+        switch_candidate macro(BINARY_OP_SUBSCR_DICT) =
             _RECORD_NOS_TYPE +
             _GUARD_NOS_DICT_SUBSCRIPT + unused/5 + _BINARY_OP_SUBSCR_DICT + POP_TOP + POP_TOP;
 
@@ -1394,7 +1666,10 @@ dummy_func(
         family(STORE_SUBSCR, INLINE_CACHE_ENTRIES_STORE_SUBSCR) = {
             STORE_SUBSCR_DICT,
             STORE_SUBSCR_LIST_INT,
-        };
+            STORE_SUBSCR_BYTEARRAY_INT,
+
+            STORE_SUBSCR_LIST_INT_UNIQUE,
+};
 
         specializing op(_SPECIALIZE_STORE_SUBSCR, (counter/1, container, sub -- container, sub)) {
             #if ENABLE_SPECIALIZATION
@@ -1417,8 +1692,60 @@ dummy_func(
 
         macro(STORE_SUBSCR) = _SPECIALIZE_STORE_SUBSCR + _STORE_SUBSCR;
 
-        macro(STORE_SUBSCR_LIST_INT) =
+        switch_candidate macro(STORE_SUBSCR_LIST_INT) =
             _GUARD_TOS_INT + _GUARD_NOS_LIST + unused/1 + _STORE_SUBSCR_LIST_INT + _POP_TOP_INT + POP_TOP;
+
+        // list[int] = value on a list that nothing else references: the
+        // free-threaded build needs no lock (see _Py_Specialize_StoreSubscr).
+        op(_STORE_SUBSCR_LIST_INT_UNIQUE, (value, list_st, sub_st -- ls, ss)) {
+            PyObject *sub = PyStackRef_AsPyObjectBorrow(sub_st);
+            PyObject *list = PyStackRef_AsPyObjectBorrow(list_st);
+
+            assert(PyLong_CheckExact(sub));
+            assert(PyList_CheckExact(list));
+            DEOPT_IF(!_PyObject_IsUniquelyReferenced(list));
+
+            Py_ssize_t index = _PyLong_CompactValue((PyLongObject *)sub);
+            Py_ssize_t len = PyList_GET_SIZE(list);
+            // Ensure index < len(list)
+            if (index < 0) {
+                index += len;
+            }
+            DEOPT_IF(index < 0 || index >= len);
+            STAT_INC(STORE_SUBSCR, hit);
+
+            PyObject *old_value = PyList_GET_ITEM(list, index);
+            FT_ATOMIC_STORE_PTR_RELEASE(_PyList_ITEMS(list)[index],
+                                        PyStackRef_AsPyObjectSteal(value));
+            assert(old_value != NULL);
+            INPUTS_DEAD();
+            ls = list_st;
+            ss = sub_st;
+            Py_DECREF(old_value);
+        }
+
+        switch_op macro(STORE_SUBSCR_LIST_INT_UNIQUE) =
+            _GUARD_TOS_INT + _GUARD_NOS_LIST + unused/1 + _STORE_SUBSCR_LIST_INT_UNIQUE + _POP_TOP_INT + POP_TOP;
+
+        // bytearray[int] = int, both index and value in range.
+        op(_STORE_SUBSCR_BYTEARRAY_INT, (value, ba_st, sub_st -- )) {
+            PyObject *value_o = PyStackRef_AsPyObjectBorrow(value);
+            PyObject *ba = PyStackRef_AsPyObjectBorrow(ba_st);
+            PyObject *sub = PyStackRef_AsPyObjectBorrow(sub_st);
+            assert(PyLong_CheckExact(sub));
+            assert(PyByteArray_CheckExact(ba));
+            EXIT_IF(!_PyLong_IsNonNegativeCompact((PyLongObject*)sub));
+            EXIT_IF(!PyLong_CheckExact(value_o) || !_PyLong_IsNonNegativeCompact((PyLongObject*)value_o));
+            Py_ssize_t index = ((PyLongObject*)sub)->long_value.ob_digit[0];
+            Py_ssize_t byte = ((PyLongObject*)value_o)->long_value.ob_digit[0];
+            EXIT_IF(PyByteArray_GET_SIZE(ba) <= index || byte > 255);
+            STAT_INC(STORE_SUBSCR, hit);
+            PyByteArray_AS_STRING(ba)[index] = (char)byte;
+            DECREF_INPUTS();
+        }
+
+        switch_op macro(STORE_SUBSCR_BYTEARRAY_INT) =
+            _GUARD_TOS_INT + _GUARD_NOS_BYTEARRAY + unused/1 + _STORE_SUBSCR_BYTEARRAY_INT;
 
         op(_STORE_SUBSCR_LIST_INT, (value, list_st, sub_st -- ls, ss)) {
             PyObject *sub = PyStackRef_AsPyObjectBorrow(sub_st);
@@ -1451,7 +1778,7 @@ dummy_func(
             Py_DECREF(old_value);
         }
 
-        macro(STORE_SUBSCR_DICT) =
+        switch_candidate macro(STORE_SUBSCR_DICT) =
             _RECORD_NOS_TYPE +
             _GUARD_NOS_DICT_STORE_SUBSCRIPT + unused/1 + _STORE_SUBSCR_DICT + POP_TOP;
 
@@ -1651,14 +1978,82 @@ dummy_func(
             none = PyStackRef_None;
         }
 
-        inst(GET_AWAITABLE, (iterable -- iter, null, none)) {
-            PyObject *iter_o = _PyEval_GetAwaitable(PyStackRef_AsPyObjectBorrow(iterable), oparg);
+        op(_GET_AWAITABLE, (iterable -- iter, null, none)) {
+            PyObject *iter_o = _PyEval_GetAwaitable(PyStackRef_AsPyObjectBorrow(iterable),
+                                                    oparg & GET_AWAITABLE_WHERE_MASK);
             PyStackRef_CLOSE(iterable);
             ERROR_IF(iter_o == NULL);
             iter = PyStackRef_FromPyObjectSteal(iter_o);
             null = PyStackRef_NULL;
             none = PyStackRef_None;
         }
+
+        // After an awaited call, the SEND loop starts right after
+        // GET_AWAITABLE: SEND is at next_instr and YIELD_VALUE follows its cache.
+        replaced op(_LAZY_CALL_OUTCOME, (lazy_outcome[(oparg >> 2) & 1], res -- lazy_outcome[(oparg >> 2) & 1], res)) {
+            if (oparg & GET_AWAITABLE_AWAITED_CALL) {
+                // The slot is at a fixed offset here: reading it through
+                // lazy_outcome would make the load wait for oparg.
+                _PyStackRef *slot = &stack_pointer[-2];
+                assert(slot == lazy_outcome);
+                (void)lazy_outcome;
+                _PyStackRef outcome = *slot;
+                if (PyStackRef_IsTaggedInt(outcome)) {
+                    *slot = PyStackRef_NULL;
+                    assert(_Py_GetBaseCodeUnit(_PyFrame_GetCode(frame),
+                                               (int)(next_instr - _PyFrame_GetBytecode(frame))).op.code == SEND);
+                    _Py_CODEUNIT *end_send = next_instr + 1 + INLINE_CACHE_ENTRIES_SEND + next_instr->op.arg;
+                    if (end_send->op.code != END_SEND) {
+                        // Emulate the monitoring event of INSTRUMENTED_END_SEND.
+                        int err = monitor_stop_iteration(tstate, frame, end_send,
+                                                         PyStackRef_AsPyObjectBorrow(res));
+                        ERROR_IF(err);
+                    }
+                    _PyStackRef v = res;
+                    DEAD(res);
+                    stack_pointer[-2] = v;
+                    stack_pointer -= 1;
+                    next_instr = end_send + 1;
+                    DISPATCH();
+                }
+                else if (!PyStackRef_IsNull(outcome)) {
+                    _PyInterpreterFrame *lazy_frame = PyStackRef_Unwrap(outcome);
+                    *slot = PyStackRef_NULL;
+                    PyGenObject *gen = _PyEval_MaterializeLazyCoro(tstate, lazy_frame);
+                    _PyStackRef v = res;
+                    DEAD(res);
+                    if (gen == NULL) {
+                        stack_pointer[-1] = PyStackRef_NULL;
+                        frame = _PyEval_ThrowIntoLazyCoro(tstate, lazy_frame, v);
+                        next_instr = frame->instr_ptr;
+                        LOAD_SP();
+                        goto error;
+                    }
+                    stack_pointer[-2] = PyStackRef_FromPyObjectStealMortal((PyObject *)gen);
+                    stack_pointer[-1] = PyStackRef_NULL;
+                    stack_pointer[0] = v;
+                    stack_pointer += 1;
+                    next_instr += 1 + INLINE_CACHE_ENTRIES_SEND;
+                    DISPATCH();
+                }
+            }
+        }
+
+        tier2 op(_GUARD_LAZY_OUTCOME_NULL, (lazy_outcome[(oparg >> 2) & 1], unused -- lazy_outcome[(oparg >> 2) & 1], unused)) {
+            EXIT_IF((oparg & GET_AWAITABLE_AWAITED_CALL) &&
+                    !PyStackRef_IsNull(lazy_outcome[0]));
+        }
+
+        op(_POP_LAZY_OUTCOME, (lazy_outcome[(oparg >> 2) & 1], res -- value)) {
+            assert(!(oparg & GET_AWAITABLE_AWAITED_CALL) ||
+                   PyStackRef_IsNull(lazy_outcome[0]));
+            (void)lazy_outcome;
+            DEAD(lazy_outcome);
+            value = res;
+            DEAD(res);
+        }
+
+        macro(GET_AWAITABLE) = _LAZY_CALL_OUTCOME + _POP_LAZY_OUTCOME + _GET_AWAITABLE;
 
         family(SEND, INLINE_CACHE_ENTRIES_SEND) = {
             SEND_GEN,
@@ -1853,28 +2248,45 @@ dummy_func(
             EXIT_IF(what == PYGEN_RETURN);
         }
 
+        replaced op(_CHECK_LAZY_CORO, (--)) {
+        }
+
+        tier2 op(_GUARD_NOT_LAZY_CORO, (--)) {
+            EXIT_IF(frame->owner == FRAME_OWNED_BY_LAZY_CORO);
+        }
+
         op(_YIELD_VALUE, (retval -- value)) {
             // NOTE: It's important that YIELD_VALUE never raises an exception!
             // The compiler treats any exception raised here as a failed close()
             // or throw() call.
             assert(frame->owner != FRAME_OWNED_BY_INTERPRETER);
             frame->instr_ptr++;
-            PyGenObject *gen = _PyGen_GetGeneratorFromFrame(frame);
             assert(FRAME_SUSPENDED_YIELD_FROM == FRAME_SUSPENDED + 1);
             assert(oparg == 0 || oparg == 1);
             _PyStackRef temp = retval;
             DEAD(retval);
             SAVE_STACK();
             DTRACE_FUNCTION_RETURN();
-            tstate->exc_info = gen->gi_exc_state.previous_item;
-            gen->gi_exc_state.previous_item = NULL;
-            _Py_LeaveRecursiveCallPy(tstate);
-            _PyInterpreterFrame *gen_frame = frame;
-            _PyThreadState_UpdateLastProfiledFrame(tstate, gen_frame, gen_frame->previous);
-            frame = tstate->current_frame = frame->previous;
-            gen_frame->previous = NULL;
-            ((_PyThreadStateImpl *)tstate)->generator_return_kind = GENERATOR_YIELD;
-            FT_ATOMIC_STORE_INT8_RELEASE(gen->gi_frame_state, FRAME_SUSPENDED + oparg);
+            int offset = 1 + INLINE_CACHE_ENTRIES_SEND;
+            if (frame->owner == FRAME_OWNED_BY_LAZY_CORO) {
+                // The caller's GET_AWAITABLE creates the coroutine. It is
+                // never instrumented, so nothing runs in between.
+                assert(oparg == 1);
+                frame = _PyEval_SuspendLazyCoro(tstate, frame);
+                offset = 0;
+            }
+            else {
+                PyGenObject *gen = _PyGen_GetGeneratorFromFrame(frame);
+                tstate->exc_info = gen->gi_exc_state.previous_item;
+                gen->gi_exc_state.previous_item = NULL;
+                _Py_LeaveRecursiveCallPy(tstate);
+                _PyInterpreterFrame *gen_frame = frame;
+                _PyThreadState_UpdateLastProfiledFrame(tstate, gen_frame, gen_frame->previous);
+                frame = tstate->current_frame = frame->previous;
+                gen_frame->previous = NULL;
+                ((_PyThreadStateImpl *)tstate)->generator_return_kind = GENERATOR_YIELD;
+                FT_ATOMIC_STORE_INT8_RELEASE(gen->gi_frame_state, FRAME_SUSPENDED + oparg);
+            }
             /* We don't know which of these is relevant here, so keep them equal */
             assert(INLINE_CACHE_ENTRIES_SEND == INLINE_CACHE_ENTRIES_FOR_ITER);
             #if TIER_ONE && defined(Py_DEBUG)
@@ -1882,16 +2294,22 @@ dummy_func(
                 Py_ssize_t i = frame->instr_ptr - _PyFrame_GetBytecode(frame);
                 assert(i >= 0 && i <= INT_MAX);
                 int opcode = _Py_GetBaseCodeUnit(_PyFrame_GetCode(frame), (int)i).op.code;
-                assert(opcode == SEND || opcode == FOR_ITER);
+                assert(offset == 0 ? opcode == GET_AWAITABLE
+                                   : (opcode == SEND || opcode == FOR_ITER));
             }
             #endif
             RELOAD_STACK();
-            LOAD_IP(1 + INLINE_CACHE_ENTRIES_SEND);
+            LOAD_IP(offset);
             value = temp;
-            LLTRACE_RESUME_FRAME();
+            // After a lazy suspension, the caller's lazy outcome slot holds a
+            // frame pointer, which nothing may see before GET_AWAITABLE runs.
+            if (offset != 0) {
+                LLTRACE_RESUME_FRAME();
+            }
         }
 
         macro(YIELD_VALUE) =
+            _CHECK_LAZY_CORO +
             _MAKE_HEAP_SAFE +
             _YIELD_VALUE;
 
@@ -1911,6 +2329,7 @@ dummy_func(
         }
 
         macro(INSTRUMENTED_YIELD_VALUE) =
+            _CHECK_LAZY_CORO +
             _YIELD_VALUE_EVENT +
             _MAKE_HEAP_SAFE +
             _YIELD_VALUE;
@@ -1967,7 +2386,8 @@ dummy_func(
         tier1 inst(CLEANUP_THROW, (sub_iter, null_in, last_sent_val, exc_value_st -- none, null_out, value)) {
             PyObject *exc_value = PyStackRef_AsPyObjectBorrow(exc_value_st);
             #if !_Py_TAIL_CALL_INTERP
-            assert(throwflag);
+            // _PyEval_ThrowIntoLazyCoro() raises in a lazily run body.
+            assert(throwflag || frame->owner == FRAME_OWNED_BY_LAZY_CORO);
             #endif
             assert(exc_value && PyExceptionInstance_Check(exc_value));
             int matches = PyErr_GivenExceptionMatches(exc_value, PyExc_StopIteration);
@@ -2019,6 +2439,8 @@ dummy_func(
             UNPACK_SEQUENCE_TWO_TUPLE,
             UNPACK_SEQUENCE_TUPLE,
             UNPACK_SEQUENCE_LIST,
+            UNPACK_SEQUENCE_STEAL_TWO_TUPLE,
+            UNPACK_SEQUENCE_STEAL_TUPLE,
         };
 
         specializing op(_SPECIALIZE_UNPACK_SEQUENCE, (counter/1, seq -- seq)) {
@@ -2044,7 +2466,7 @@ dummy_func(
 
         macro(UNPACK_SEQUENCE) = _SPECIALIZE_UNPACK_SEQUENCE + _UNPACK_SEQUENCE;
 
-        macro(UNPACK_SEQUENCE_TWO_TUPLE) =
+        switch_candidate macro(UNPACK_SEQUENCE_TWO_TUPLE) =
             _GUARD_TOS_TUPLE + unused/1 + _UNPACK_SEQUENCE_TWO_TUPLE;
 
         op(_UNPACK_SEQUENCE_TWO_TUPLE, (seq -- val1, val0)) {
@@ -2077,7 +2499,7 @@ dummy_func(
             _PyStolenTuple_Free(seq_o);
         }
 
-        macro(UNPACK_SEQUENCE_TUPLE) =
+        switch_candidate macro(UNPACK_SEQUENCE_TUPLE) =
             _GUARD_TOS_TUPLE + unused/1 + _UNPACK_SEQUENCE_TUPLE;
 
         op(_UNPACK_SEQUENCE_TUPLE, (seq -- values[oparg])) {
@@ -2106,8 +2528,66 @@ dummy_func(
             _PyStolenTuple_Free(seq_o);
         }
 
-        macro(UNPACK_SEQUENCE_LIST) =
+        switch_candidate macro(UNPACK_SEQUENCE_LIST) =
             _GUARD_TOS_LIST + unused/1 + _UNPACK_SEQUENCE_LIST;
+
+        // Unpack a tuple that is only referenced from the stack (a fresh
+        // return value, typically): steal its items and free the shell
+        // (tier 1 counterpart of _UNPACK_SEQUENCE_UNIQUE_*). A shared tuple
+        // takes the increfing path, so only a type or length mismatch deopts.
+        op(_UNPACK_SEQUENCE_STEAL_TWO_TUPLE, (seq -- val1, val0)) {
+            assert(oparg == 2);
+            PyObject *seq_o = PyStackRef_AsPyObjectBorrow(seq);
+            assert(PyTuple_CheckExact(seq_o));
+            EXIT_IF(PyTuple_GET_SIZE(seq_o) != 2);
+            STAT_INC(UNPACK_SEQUENCE, hit);
+            int owned = PyStackRef_RefcountOnObject(seq);
+            seq_o = PyStackRef_AsPyObjectSteal(seq);
+            if (owned && BINARY_OP_INPLACE_IS_UNIQUE(seq_o)) {
+                val0 = PyStackRef_FromPyObjectSteal(PyTuple_GET_ITEM(seq_o, 0));
+                val1 = PyStackRef_FromPyObjectSteal(PyTuple_GET_ITEM(seq_o, 1));
+                PyObject_GC_UnTrack(seq_o);
+                _PyStolenTuple_Free(seq_o);
+            }
+            else {
+                val0 = PyStackRef_FromPyObjectNew(PyTuple_GET_ITEM(seq_o, 0));
+                val1 = PyStackRef_FromPyObjectNew(PyTuple_GET_ITEM(seq_o, 1));
+                if (owned) {
+                    Py_DECREF(seq_o);
+                }
+            }
+        }
+
+        switch_op macro(UNPACK_SEQUENCE_STEAL_TWO_TUPLE) =
+            _GUARD_TOS_TUPLE + unused/1 + _UNPACK_SEQUENCE_STEAL_TWO_TUPLE;
+
+        op(_UNPACK_SEQUENCE_STEAL_TUPLE, (seq -- values[oparg])) {
+            PyObject *seq_o = PyStackRef_AsPyObjectBorrow(seq);
+            assert(PyTuple_CheckExact(seq_o));
+            EXIT_IF(PyTuple_GET_SIZE(seq_o) != oparg);
+            STAT_INC(UNPACK_SEQUENCE, hit);
+            int owned = PyStackRef_RefcountOnObject(seq);
+            seq_o = PyStackRef_AsPyObjectSteal(seq);
+            PyObject **items = _PyTuple_ITEMS(seq_o);
+            if (owned && BINARY_OP_INPLACE_IS_UNIQUE(seq_o)) {
+                for (int i = oparg; --i >= 0; ) {
+                    *values++ = PyStackRef_FromPyObjectSteal(items[i]);
+                }
+                PyObject_GC_UnTrack(seq_o);
+                _PyStolenTuple_Free(seq_o);
+            }
+            else {
+                for (int i = oparg; --i >= 0; ) {
+                    *values++ = PyStackRef_FromPyObjectNew(items[i]);
+                }
+                if (owned) {
+                    Py_DECREF(seq_o);
+                }
+            }
+        }
+
+        switch_op macro(UNPACK_SEQUENCE_STEAL_TUPLE) =
+            _GUARD_TOS_TUPLE + unused/1 + _UNPACK_SEQUENCE_STEAL_TUPLE;
 
         op(_UNPACK_SEQUENCE_LIST, (seq -- values[oparg])) {
             PyObject *seq_o = PyStackRef_AsPyObjectBorrow(seq);
@@ -3225,13 +3705,13 @@ dummy_func(
 
         macro(COMPARE_OP) = _SPECIALIZE_COMPARE_OP + _COMPARE_OP;
 
-        macro(COMPARE_OP_FLOAT) =
+        switch_candidate macro(COMPARE_OP_FLOAT) =
             _GUARD_TOS_FLOAT + _GUARD_NOS_FLOAT + unused/1 + _COMPARE_OP_FLOAT + _POP_TOP_FLOAT + _POP_TOP_FLOAT;
 
-        macro(COMPARE_OP_INT) =
+        switch_candidate macro(COMPARE_OP_INT) =
             _GUARD_TOS_INT + _GUARD_NOS_INT + unused/1 + _COMPARE_OP_INT + _POP_TOP_INT + _POP_TOP_INT;
 
-        macro(COMPARE_OP_STR) =
+        switch_candidate macro(COMPARE_OP_STR) =
             _GUARD_TOS_UNICODE + _GUARD_NOS_UNICODE + unused/1 + _COMPARE_OP_STR + _POP_TOP_UNICODE + _POP_TOP_UNICODE;
 
         op(_COMPARE_OP_FLOAT, (left, right -- res, l, r)) {
@@ -3350,7 +3830,7 @@ dummy_func(
             EXIT_IF(!PyFrozenSet_CheckExact(o));
         }
 
-        macro(CONTAINS_OP_SET) = _GUARD_TOS_ANY_SET + unused/1 + _CONTAINS_OP_SET + POP_TOP + POP_TOP;
+        switch_candidate macro(CONTAINS_OP_SET) = _GUARD_TOS_ANY_SET + unused/1 + _CONTAINS_OP_SET + POP_TOP + POP_TOP;
 
         op(_CONTAINS_OP_SET, (left, right -- b, l, r)) {
             PyObject *left_o = PyStackRef_AsPyObjectBorrow(left);
@@ -3369,7 +3849,7 @@ dummy_func(
             INPUTS_DEAD();
         }
 
-        macro(CONTAINS_OP_DICT) = _GUARD_TOS_ANY_DICT + unused/1 + _CONTAINS_OP_DICT + POP_TOP + POP_TOP;
+        switch_candidate macro(CONTAINS_OP_DICT) = _GUARD_TOS_ANY_DICT + unused/1 + _CONTAINS_OP_DICT + POP_TOP + POP_TOP;
 
         op(_CONTAINS_OP_DICT, (left, right -- b, l, r)) {
             PyObject *left_o = PyStackRef_AsPyObjectBorrow(left);
@@ -3551,6 +4031,18 @@ dummy_func(
             COPY, TO_BOOL, POP_JUMP_IF_TRUE,
         ];
 
+        // SWITCH_OP: one generic specialized instruction shared by several
+        // instruction families. Specializations annotated `switch_op` (and,
+        // with SWITCH_OPS=2 at regen time, `switch_candidate`) have no opcode of
+        // their own: the cases generator emits them as cases of this
+        // instruction, dispatched on the case number stored in the first cache
+        // entry in place of the adaptive counter. The body below is only
+        // used when no specialization is folded.
+        tier1 inst(SWITCH_OP, (unused/1, unused/1 -- )) {
+            (void)oparg;
+            Py_UNREACHABLE();
+        }
+
         tier1 inst(ENTER_EXECUTOR, (--)) {
             #ifdef _Py_TIER2
             PyCodeObject *code = _PyFrame_GetCode(frame);
@@ -3560,7 +4052,7 @@ dummy_func(
                 int og_oparg = (oparg & ~255) | executor->vm_data.oparg;
                 next_instr = this_instr;
                 if (_PyJit_EnterExecutorShouldStopTracing(og_opcode)) {
-                    if (_PyOpcode_Caches[_PyOpcode_Deopt[og_opcode]]) {
+                    if (_PyOpcode_Caches[_PyOpcode_Deopt[og_opcode]] && og_opcode != SWITCH_OP) {
                         PAUSE_ADAPTIVE_COUNTER(this_instr[1].counter);
                     }
                     opcode = og_opcode;
@@ -3580,7 +4072,7 @@ dummy_func(
                 opcode = executor->vm_data.opcode;
                 oparg = (oparg & ~255) | executor->vm_data.oparg;
                 next_instr = this_instr;
-                if (_PyOpcode_Caches[_PyOpcode_Deopt[opcode]]) {
+                if (_PyOpcode_Caches[_PyOpcode_Deopt[opcode]] && opcode != SWITCH_OP) {
                     PAUSE_ADAPTIVE_COUNTER(this_instr[1].counter);
                 }
                 DISPATCH_GOTO();
@@ -3767,6 +4259,7 @@ dummy_func(
             FOR_ITER_TUPLE,
             FOR_ITER_RANGE,
             FOR_ITER_GEN,
+            FOR_ITER_MAP,
             FOR_ITER_VIRTUAL,
         };
 
@@ -4097,6 +4590,44 @@ dummy_func(
             _FOR_ITER_GEN_FRAME +
             _PUSH_FRAME;
 
+        // Iteration over map(func, iterable) where func is a Python
+        // function: push the frame of func instead of calling map.__next__.
+        // A case of SWITCH_OP: the exception unwinding code identifies it by
+        // its case number (see exit_unwind_notrace).
+        switch_op tier1 inst(FOR_ITER_MAP, (unused/1, iter, null -- iter, null, unused)) {
+            PyObject *map_o = PyStackRef_AsPyObjectBorrow(iter);
+            DEOPT_IF(Py_TYPE(map_o) != &PyMap_Type);
+            DEOPT_IF(IS_PEP523_HOOKED(tstate));
+            _PyMapObject *lz = (_PyMapObject *)map_o;
+            DEOPT_IF(PyTuple_GET_SIZE(lz->iters) != 1);
+            PyObject *func = lz->func;
+            DEOPT_IF(Py_TYPE(func) != &PyFunction_Type);
+            DEOPT_IF(((PyFunctionObject *)func)->vectorcall != _PyFunction_Vectorcall);
+            STAT_INC(FOR_ITER, hit);
+            _PyStackRef inner = PyStackRef_FromPyObjectBorrow(PyTuple_GET_ITEM(lz->iters, 0));
+            _PyStackRef index = PyStackRef_NULL;
+            _PyStackRef item = _PyForIter_VirtualIteratorNext(tstate, frame, inner, &index);
+            if (!PyStackRef_IsValid(item)) {
+                if (PyStackRef_IsError(item)) {
+                    ERROR_NO_POP();
+                }
+                // Jump forward by oparg and skip the following END_FOR
+                JUMPBY(oparg + 1);
+                DISPATCH();
+            }
+            int code_flags = ((PyCodeObject*)PyFunction_GET_CODE(func))->co_flags;
+            PyObject *locals = code_flags & CO_OPTIMIZED ? NULL : Py_NewRef(PyFunction_GET_GLOBALS(func));
+            _PyInterpreterFrame *new_frame = _PyEvalFramePushAndInit(
+                tstate, PyStackRef_FromPyObjectNew(func), locals,
+                &item, 1, NULL, frame
+            );
+            if (new_frame == NULL) {
+                ERROR_NO_POP();
+            }
+            frame->return_offset = INSTRUCTION_SIZE;
+            DISPATCH_INLINED(new_frame);
+        }
+
         op(_INSERT_NULL, (self -- method_and_self[2])) {
             method_and_self[1] = self;
             method_and_self[0] = PyStackRef_NULL;
@@ -4318,6 +4849,12 @@ dummy_func(
             CALL_PY_GENERAL,
             CALL_BOUND_METHOD_GENERAL,
             CALL_NON_PY_GENERAL,
+            CALL_PY_EXACT_ARGS_AWAITED,
+            CALL_BOUND_METHOD_EXACT_ARGS_AWAITED,
+            CALL_PY_GENERAL_AWAITED,
+            CALL_BOUND_METHOD_GENERAL_AWAITED,
+
+            CALL_LIST_APPEND_UNIQUE,
         };
 
         specializing op(_SPECIALIZE_CALL, (counter/1, callable, self_or_null, unused[oparg] -- callable, self_or_null, unused[oparg])) {
@@ -4375,6 +4912,9 @@ dummy_func(
                 // so there is no need to clean them up.
                 if (new_frame == NULL) {
                     ERROR_NO_POP();
+                }
+                if (IS_AWAITED_CALL() && opcode != INSTRUMENTED_CALL) {
+                    MAYBE_START_LAZY_CORO(new_frame);
                 }
                 frame->return_offset = INSTRUCTION_SIZE;
                 DISPATCH_INLINED(new_frame);
@@ -4467,6 +5007,17 @@ dummy_func(
             _SAVE_RETURN_OFFSET +
             _PUSH_FRAME;
 
+        switch_op macro(CALL_PY_GENERAL_AWAITED) =
+            _RECORD_CALLABLE +
+            unused/1 +
+            _CHECK_PEP_523 +
+            _CHECK_FUNCTION_VERSION +
+            _CHECK_RECURSION_REMAINING +
+            _PY_FRAME_GENERAL +
+            _START_LAZY_CORO +
+            _SAVE_RETURN_OFFSET +
+            _PUSH_FRAME;
+
         op(_CHECK_METHOD_VERSION, (func_version/2, callable, null, unused[oparg] -- callable, null, unused[oparg])) {
             PyObject *callable_o = PyStackRef_AsPyObjectBorrow(callable);
 
@@ -4497,6 +5048,19 @@ dummy_func(
             flush + // so that self is in the argument array
             _CHECK_RECURSION_REMAINING +
             _PY_FRAME_GENERAL +
+            _SAVE_RETURN_OFFSET +
+            _PUSH_FRAME;
+
+        switch_op macro(CALL_BOUND_METHOD_GENERAL_AWAITED) =
+            _RECORD_BOUND_METHOD +
+            unused/1 +
+            _CHECK_PEP_523 +
+            _CHECK_METHOD_VERSION +
+            _EXPAND_METHOD +
+            flush +
+            _CHECK_RECURSION_REMAINING +
+            _PY_FRAME_GENERAL +
+            _START_LAZY_CORO +
             _SAVE_RETURN_OFFSET +
             _PUSH_FRAME;
 
@@ -4620,6 +5184,26 @@ dummy_func(
             _SAVE_RETURN_OFFSET +
             _PUSH_FRAME;
 
+        switch_op macro(CALL_BOUND_METHOD_EXACT_ARGS_AWAITED) =
+            _RECORD_BOUND_METHOD +
+            unused/1 +
+            _CHECK_PEP_523 +
+            _CHECK_CALL_BOUND_METHOD_EXACT_ARGS +
+            _INIT_CALL_BOUND_METHOD_EXACT_ARGS +
+            flush +
+            _CHECK_FUNCTION_VERSION +
+            _CHECK_FUNCTION_EXACT_ARGS +
+            _CHECK_STACK_SPACE +
+            _CHECK_RECURSION_REMAINING +
+            _INIT_CALL_PY_EXACT_ARGS +
+            _START_LAZY_CORO +
+            _SAVE_RETURN_OFFSET +
+            _PUSH_FRAME;
+
+        replaced op(_START_LAZY_CORO, (new_frame -- new_frame)) {
+            MAYBE_START_LAZY_CORO(PyStackRef_Unwrap(new_frame));
+        }
+
         macro(CALL_PY_EXACT_ARGS) =
             _RECORD_CALLABLE +
             unused/1 + // Skip over the counter
@@ -4629,6 +5213,19 @@ dummy_func(
             _CHECK_STACK_SPACE +
             _CHECK_RECURSION_REMAINING +
             _INIT_CALL_PY_EXACT_ARGS +
+            _SAVE_RETURN_OFFSET +
+            _PUSH_FRAME;
+
+        switch_op macro(CALL_PY_EXACT_ARGS_AWAITED) =
+            _RECORD_CALLABLE +
+            unused/1 +
+            _CHECK_PEP_523 +
+            _CHECK_FUNCTION_VERSION +
+            _CHECK_FUNCTION_EXACT_ARGS +
+            _CHECK_STACK_SPACE +
+            _CHECK_RECURSION_REMAINING +
+            _INIT_CALL_PY_EXACT_ARGS +
+            _START_LAZY_CORO +
             _SAVE_RETURN_OFFSET +
             _PUSH_FRAME;
 
@@ -5027,6 +5624,34 @@ dummy_func(
             POP_TOP +
             POP_TOP;
 
+        // list.append(x) on a list that nothing else references: the
+        // free-threaded build needs no lock (see _Py_Specialize_Call).
+        op(_CALL_LIST_APPEND_UNIQUE, (callable, self, arg -- none, c, s)) {
+            assert(oparg == 1);
+            PyObject *self_o = PyStackRef_AsPyObjectBorrow(self);
+            DEOPT_IF(!_PyObject_IsUniquelyReferenced(self_o));
+            STAT_INC(CALL, hit);
+            int err = _PyList_AppendTakeRef((PyListObject *)self_o, PyStackRef_AsPyObjectSteal(arg));
+            if (err) {
+                ERROR_NO_POP();
+            }
+            c = callable;
+            s = self;
+            DEAD(callable);
+            DEAD(self);
+            none = PyStackRef_None;
+        }
+
+        switch_op macro(CALL_LIST_APPEND_UNIQUE) =
+            unused/1 +
+            unused/2 +
+            _GUARD_CALLABLE_LIST_APPEND +
+            _GUARD_NOS_NOT_NULL +
+            _GUARD_NOS_LIST +
+            _CALL_LIST_APPEND_UNIQUE +
+            POP_TOP +
+            POP_TOP;
+
         op(_GUARD_CALLABLE_LIST_APPEND, (callable, unused, unused -- callable, unused, unused)){
             PyObject *callable_o = PyStackRef_AsPyObjectBorrow(callable);
             PyInterpreterState *interp = tstate->interp;
@@ -5354,6 +5979,8 @@ dummy_func(
             CALL_KW_BOUND_METHOD,
             CALL_KW_PY,
             CALL_KW_NON_PY,
+            CALL_KW_PY_AWAITED,
+            CALL_KW_BOUND_METHOD_AWAITED,
         };
 
         op(_MONITOR_CALL_KW, (callable, self_or_null, args[oparg], unused -- callable, self_or_null, args[oparg], unused)) {
@@ -5420,6 +6047,9 @@ dummy_func(
                 // so there is no need to clean them up.
                 if (new_frame == NULL) {
                     ERROR_NO_POP();
+                }
+                if (IS_AWAITED_CALL() && opcode != INSTRUMENTED_CALL_KW) {
+                    MAYBE_START_LAZY_CORO(new_frame);
                 }
                 assert(INSTRUCTION_SIZE == 1 + INLINE_CACHE_ENTRIES_CALL_KW);
                 frame->return_offset = INSTRUCTION_SIZE;
@@ -5489,6 +6119,17 @@ dummy_func(
             _SAVE_RETURN_OFFSET +
             _PUSH_FRAME;
 
+        switch_op macro(CALL_KW_PY_AWAITED) =
+            _RECORD_CALLABLE_KW +
+            unused/1 +
+            _CHECK_PEP_523 +
+            _CHECK_FUNCTION_VERSION_KW +
+            _CHECK_RECURSION_REMAINING +
+            _PY_FRAME_KW +
+            _START_LAZY_CORO +
+            _SAVE_RETURN_OFFSET +
+            _PUSH_FRAME;
+
         op(_CHECK_METHOD_VERSION_KW, (func_version/2, callable, null, unused[oparg], unused -- callable, null, unused[oparg], unused)) {
             PyObject *callable_o = PyStackRef_AsPyObjectBorrow(callable);
 
@@ -5518,6 +6159,18 @@ dummy_func(
             _EXPAND_METHOD_KW +
             flush + // so that self is in the argument array
             _PY_FRAME_KW +
+            _SAVE_RETURN_OFFSET +
+            _PUSH_FRAME;
+
+        switch_op macro(CALL_KW_BOUND_METHOD_AWAITED) =
+            _RECORD_CALLABLE_KW +
+            unused/1 +
+            _CHECK_PEP_523 +
+            _CHECK_METHOD_VERSION_KW +
+            _EXPAND_METHOD_KW +
+            flush +
+            _PY_FRAME_KW +
+            _START_LAZY_CORO +
             _SAVE_RETURN_OFFSET +
             _PUSH_FRAME;
 
@@ -5666,6 +6319,9 @@ dummy_func(
                     if (new_frame == NULL) {
                         ERROR_NO_POP();
                     }
+                    if (IS_AWAITED_CALL()) {
+                        MAYBE_START_LAZY_CORO(new_frame);
+                    }
                     assert(INSTRUCTION_SIZE == 1 + INLINE_CACHE_ENTRIES_CALL_FUNCTION_EX);
                     frame->return_offset = INSTRUCTION_SIZE;
                     DISPATCH_INLINED(new_frame);
@@ -5738,6 +6394,7 @@ dummy_func(
             _MAKE_CALLARGS_A_TUPLE +
             _CHECK_IS_PY_CALLABLE_EX +
             _PY_FRAME_EX +
+            _MAYBE_LAZY_CORO +
             _SAVE_RETURN_OFFSET +
             _PUSH_FRAME;
 
@@ -5810,25 +6467,60 @@ dummy_func(
         inst(RETURN_GENERATOR, (-- res)) {
             assert(PyStackRef_FunctionCheck(frame->f_funcobj));
             PyFunctionObject *func = (PyFunctionObject *)PyStackRef_AsPyObjectBorrow(frame->f_funcobj);
-            PyGenObject *gen = (PyGenObject *)_Py_MakeCoro(func);
-            ERROR_IF(gen == NULL);
-            assert(STACK_LEVEL() <= 2);
-            SAVE_STACK();
-            _PyInterpreterFrame *gen_frame = &gen->gi_iframe;
-            frame->instr_ptr++;
-            _PyFrame_Copy(frame, gen_frame);
-            assert(frame->frame_obj == NULL);
-            gen->gi_frame_state = FRAME_CREATED;
-            gen_frame->owner = FRAME_OWNED_BY_GENERATOR;
-            _Py_LeaveRecursiveCallPy(tstate);
-            _PyInterpreterFrame *prev = frame->previous;
-            _PyThreadState_UpdateLastProfiledFrame(tstate, frame, prev);
-            _PyThreadState_PopFrame(tstate, frame);
-            frame = tstate->current_frame = prev;
-            LOAD_IP(frame->return_offset);
-            RELOAD_STACK();
-            res = PyStackRef_FromPyObjectStealMortal((PyObject *)gen);
-            LLTRACE_RESUME_FRAME();
+            _PyErr_StackItem *exc_info = NULL;
+            #if TIER_ONE
+            if (frame->lazy_coro == LAZY_CORO_REQUESTED) {
+                /* The body's exception state, as SEND_GEN would push. */
+                exc_info = (_PyErr_StackItem *)_PyThreadState_PushFrame(
+                    tstate, sizeof(_PyErr_StackItem) / sizeof(PyObject *));
+                if (exc_info == NULL) {
+                    _PyErr_Clear(tstate);
+                }
+            }
+            #endif
+            if (exc_info != NULL) {
+                exc_info->exc_value = NULL;
+                exc_info->previous_item = tstate->exc_info;
+                tstate->exc_info = exc_info;
+                frame->owner = FRAME_OWNED_BY_LAZY_CORO;
+                /* While the body runs, the caller is at the await, as at
+                 * SEND on the eager path. */
+                _PyInterpreterFrame *caller = frame->previous;
+                caller->instr_ptr += caller->return_offset;
+                caller->return_offset = 0;
+                _Py_CODEUNIT *send = caller->instr_ptr + 1;
+                if (send->op.code == INSTRUMENTED_LINE && !tstate->tracing) {
+                    /* The LINE event of the await, which the eager path
+                     * emits at SEND before the body runs. */
+                    int err = _Py_call_instrumentation_line(
+                        tstate, caller, send, caller->instr_ptr) < 0;
+                    ERROR_IF(err);
+                }
+                /* The following POP_TOP discards this. */
+                res = PyStackRef_None;
+            }
+            else {
+                frame->lazy_coro = 0;
+                PyGenObject *gen = (PyGenObject *)_Py_MakeCoro(func);
+                ERROR_IF(gen == NULL);
+                assert(STACK_LEVEL() <= 2);
+                SAVE_STACK();
+                _PyInterpreterFrame *gen_frame = &gen->gi_iframe;
+                frame->instr_ptr++;
+                _PyFrame_Copy(frame, gen_frame);
+                assert(frame->frame_obj == NULL);
+                gen->gi_frame_state = FRAME_CREATED;
+                gen_frame->owner = FRAME_OWNED_BY_GENERATOR;
+                _Py_LeaveRecursiveCallPy(tstate);
+                _PyInterpreterFrame *prev = frame->previous;
+                _PyThreadState_UpdateLastProfiledFrame(tstate, frame, prev);
+                _PyThreadState_PopFrame(tstate, frame);
+                frame = tstate->current_frame = prev;
+                LOAD_IP(frame->return_offset);
+                RELOAD_STACK();
+                res = PyStackRef_FromPyObjectStealMortal((PyObject *)gen);
+                LLTRACE_RESUME_FRAME();
+            }
         }
 
         inst(BUILD_SLICE, (args[oparg] -- slice)) {
@@ -5937,6 +6629,7 @@ dummy_func(
                     DISPATCH();
                 }
             }
+            assert(original_opcode != SWITCH_OP);
             if (_PyOpcode_Caches[original_opcode]) {
                 _PyBinaryOpCache *cache = (_PyBinaryOpCache *)(next_instr+1);
                 /* Prevent the underlying instruction from specializing
@@ -5953,6 +6646,7 @@ dummy_func(
                 tstate, frame, this_instr);
             ERROR_IF(next_opcode < 0);
             next_instr = this_instr;
+            assert(next_opcode != SWITCH_OP);
             if (_PyOpcode_Caches[next_opcode]) {
                 PAUSE_ADAPTIVE_COUNTER(next_instr[1].counter);
             }
@@ -6105,6 +6799,12 @@ dummy_func(
             DEOPT_IF(!_PyThreadState_HasStackSpace(tstate, framesize));
         }
 
+        replaced op(_MAYBE_LAZY_CORO, (new_frame -- new_frame)) {
+            if (IS_AWAITED_CALL()) {
+                MAYBE_START_LAZY_CORO(PyStackRef_Unwrap(new_frame));
+            }
+        }
+
         op(_SAVE_RETURN_OFFSET, (--)) {
             #if TIER_ONE
             frame->return_offset = (uint16_t)(next_instr - this_instr);
@@ -6235,7 +6935,7 @@ dummy_func(
         tier2 op(_COLD_EXIT, ( -- )) {
             _PyExitData *exit = tstate->jit_exit;
             assert(exit != NULL);
-            assert(frame->owner < FRAME_OWNED_BY_INTERPRETER);
+            assert(frame->owner != FRAME_OWNED_BY_INTERPRETER);
             _Py_CODEUNIT *target = _PyFrame_GetBytecode(frame) + exit->target;
             _Py_BackoffCounter temperature = exit->temperature;
             _PyExecutorObject *executor;
@@ -6544,6 +7244,16 @@ dummy_func(
             }
             next_instr = frame->instr_ptr;
             RELOAD_STACK();
+            if (next_instr->op.code == SWITCH_OP &&
+                _PySwitchOp_Case(next_instr) == SWITCH_CASE_FOR_ITER_MAP &&
+                _PyErr_ExceptionMatches(tstate, PyExc_StopIteration))
+            {
+                // StopIteration raised by the function of map(function, it)
+                // ends the loop, as it does when raised from map.__next__.
+                _PyErr_Clear(tstate);
+                next_instr += 2 + INLINE_CACHE_ENTRIES_FOR_ITER + next_instr->op.arg;
+                DISPATCH();
+            }
             goto error;
         }
 
@@ -6612,6 +7322,14 @@ dummy_func(
             tracer->prev_state.instr_frame = frame;
             tracer->prev_state.instr_oparg = oparg;
             tracer->prev_state.instr_stacklevel = PyStackRef_IsNone(frame->f_executable) ? 2 : STACK_LEVEL();
+            if (opcode == SWITCH_OP) {
+                // The counter holds the case number: back to the generic
+                // instruction first, so that the counter can be reset.
+                FT_ATOMIC_STORE_UINT8_RELAXED(next_instr->op.code,
+                                              _PySwitchOp_Deopt[_PySwitchOp_Case(next_instr)]);
+                SWITCH_OP_FENCE_RELEASE();
+                opcode = next_instr->op.code;
+            }
             if (_PyOpcode_Caches[_PyOpcode_Deopt[opcode]]
                 // Branch opcodes use the cache for branch history, not
                 // specialization counters.  Don't reset it.

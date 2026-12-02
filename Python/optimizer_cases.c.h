@@ -211,6 +211,13 @@
             break;
         }
 
+        case _UNARY_NEGATIVE_INPLACE: {
+            JitOptRef res;
+            res = sym_new_not_null(ctx);
+            stack_pointer[-1] = res;
+            break;
+        }
+
         case _UNARY_NEGATIVE: {
             JitOptRef value;
             JitOptRef res;
@@ -477,6 +484,13 @@
             stack_pointer[0] = v;
             stack_pointer += 1;
             ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+            break;
+        }
+
+        case _TO_BOOL_SIZED: {
+            JitOptRef res;
+            res = sym_new_not_null(ctx);
+            stack_pointer[-1] = res;
             break;
         }
 
@@ -1019,6 +1033,124 @@
             stack_pointer[-2] = res;
             stack_pointer[-1] = l;
             stack_pointer[0] = r;
+            stack_pointer += 1;
+            ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+            break;
+        }
+
+        case _GUARD_BINARY_OP_INPLACE: {
+            break;
+        }
+
+        case _BINARY_OP_INPLACE: {
+            JitOptRef res;
+            res = sym_new_not_null(ctx);
+            CHECK_STACK_BOUNDS(-1);
+            stack_pointer[-2] = res;
+            stack_pointer += -1;
+            ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+            break;
+        }
+
+        case _BINARY_OP_FLOOR_DIVIDE_INT: {
+            JitOptRef res;
+            JitOptRef l;
+            JitOptRef r;
+            res = sym_new_not_null(ctx);
+            l = sym_new_not_null(ctx);
+            r = sym_new_not_null(ctx);
+            CHECK_STACK_BOUNDS(1);
+            stack_pointer[-2] = res;
+            stack_pointer[-1] = l;
+            stack_pointer[0] = r;
+            stack_pointer += 1;
+            ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+            break;
+        }
+
+        case _BINARY_OP_REMAINDER_INT: {
+            JitOptRef res;
+            JitOptRef l;
+            JitOptRef r;
+            res = sym_new_not_null(ctx);
+            l = sym_new_not_null(ctx);
+            r = sym_new_not_null(ctx);
+            CHECK_STACK_BOUNDS(1);
+            stack_pointer[-2] = res;
+            stack_pointer[-1] = l;
+            stack_pointer[0] = r;
+            stack_pointer += 1;
+            ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+            break;
+        }
+
+        case _BINARY_OP_LSHIFT_INT: {
+            JitOptRef res;
+            JitOptRef l;
+            JitOptRef r;
+            res = sym_new_not_null(ctx);
+            l = sym_new_not_null(ctx);
+            r = sym_new_not_null(ctx);
+            CHECK_STACK_BOUNDS(1);
+            stack_pointer[-2] = res;
+            stack_pointer[-1] = l;
+            stack_pointer[0] = r;
+            stack_pointer += 1;
+            ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+            break;
+        }
+
+        case _BINARY_OP_RSHIFT_INT: {
+            JitOptRef res;
+            JitOptRef l;
+            JitOptRef r;
+            res = sym_new_not_null(ctx);
+            l = sym_new_not_null(ctx);
+            r = sym_new_not_null(ctx);
+            CHECK_STACK_BOUNDS(1);
+            stack_pointer[-2] = res;
+            stack_pointer[-1] = l;
+            stack_pointer[0] = r;
+            stack_pointer += 1;
+            ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+            break;
+        }
+
+        case _GUARD_NOS_BYTES: {
+            break;
+        }
+
+        case _GUARD_NOS_BYTEARRAY: {
+            break;
+        }
+
+        case _BINARY_OP_SUBSCR_BYTES_INT: {
+            JitOptRef res;
+            JitOptRef b;
+            JitOptRef i;
+            res = sym_new_not_null(ctx);
+            b = sym_new_not_null(ctx);
+            i = sym_new_not_null(ctx);
+            CHECK_STACK_BOUNDS(1);
+            stack_pointer[-2] = res;
+            stack_pointer[-1] = b;
+            stack_pointer[0] = i;
+            stack_pointer += 1;
+            ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+            break;
+        }
+
+        case _BINARY_OP_SUBSCR_BYTEARRAY_INT: {
+            JitOptRef res;
+            JitOptRef b;
+            JitOptRef i;
+            res = sym_new_not_null(ctx);
+            b = sym_new_not_null(ctx);
+            i = sym_new_not_null(ctx);
+            CHECK_STACK_BOUNDS(1);
+            stack_pointer[-2] = res;
+            stack_pointer[-1] = b;
+            stack_pointer[0] = i;
             stack_pointer += 1;
             ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
             break;
@@ -1729,6 +1861,26 @@
             break;
         }
 
+        case _STORE_SUBSCR_LIST_INT_UNIQUE: {
+            JitOptRef ls;
+            JitOptRef ss;
+            ls = sym_new_not_null(ctx);
+            ss = sym_new_not_null(ctx);
+            CHECK_STACK_BOUNDS(-1);
+            stack_pointer[-3] = ls;
+            stack_pointer[-2] = ss;
+            stack_pointer += -1;
+            ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+            break;
+        }
+
+        case _STORE_SUBSCR_BYTEARRAY_INT: {
+            CHECK_STACK_BOUNDS(-3);
+            stack_pointer += -3;
+            ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+            break;
+        }
+
         case _STORE_SUBSCR_LIST_INT: {
             JitOptRef sub_st;
             JitOptRef list_st;
@@ -1908,6 +2060,22 @@
             break;
         }
 
+        /* _LAZY_CALL_OUTCOME is not a viable micro-op for tier 2 */
+
+        case _GUARD_LAZY_OUTCOME_NULL: {
+            break;
+        }
+
+        case _POP_LAZY_OUTCOME: {
+            JitOptRef value;
+            value = sym_new_not_null(ctx);
+            CHECK_STACK_BOUNDS(-((oparg >> 2) & 1));
+            stack_pointer[-1 - ((oparg >> 2) & 1)] = value;
+            stack_pointer += -((oparg >> 2) & 1);
+            ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+            break;
+        }
+
         case _SEND_GEN_FRAME: {
             JitOptRef v;
             JitOptRef receiver;
@@ -1975,6 +2143,12 @@
             stack_pointer[-3] = asend;
             stack_pointer[-2] = null_out;
             stack_pointer[-1] = retval;
+            break;
+        }
+
+        /* _CHECK_LAZY_CORO is not a viable micro-op for tier 2 */
+
+        case _GUARD_NOT_LAZY_CORO: {
             break;
         }
 
@@ -2128,6 +2302,31 @@
         }
 
         case _UNPACK_SEQUENCE_UNIQUE_TUPLE: {
+            JitOptRef *values;
+            values = &stack_pointer[-1];
+            for (int _i = oparg; --_i >= 0;) {
+                values[_i] = sym_new_not_null(ctx);
+            }
+            CHECK_STACK_BOUNDS(-1 + oparg);
+            stack_pointer += -1 + oparg;
+            ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+            break;
+        }
+
+        case _UNPACK_SEQUENCE_STEAL_TWO_TUPLE: {
+            JitOptRef val1;
+            JitOptRef val0;
+            val1 = sym_new_not_null(ctx);
+            val0 = sym_new_not_null(ctx);
+            CHECK_STACK_BOUNDS(1);
+            stack_pointer[-1] = val1;
+            stack_pointer[0] = val0;
+            stack_pointer += 1;
+            ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+            break;
+        }
+
+        case _UNPACK_SEQUENCE_STEAL_TUPLE: {
             JitOptRef *values;
             values = &stack_pointer[-1];
             for (int _i = oparg; --_i >= 0;) {
@@ -4290,6 +4489,8 @@
             break;
         }
 
+        /* _START_LAZY_CORO is not a viable micro-op for tier 2 */
+
         case _GUARD_NOS_NULL: {
             JitOptRef null;
             null = stack_pointer[-2];
@@ -4736,6 +4937,19 @@
             stack_pointer[-4] = res;
             stack_pointer += -3;
             ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+            break;
+        }
+
+        case _CALL_LIST_APPEND_UNIQUE: {
+            JitOptRef none;
+            JitOptRef c;
+            JitOptRef s;
+            none = sym_new_not_null(ctx);
+            c = sym_new_not_null(ctx);
+            s = sym_new_not_null(ctx);
+            stack_pointer[-3] = none;
+            stack_pointer[-2] = c;
+            stack_pointer[-1] = s;
             break;
         }
 
@@ -5595,6 +5809,8 @@
             (void)framesize;
             break;
         }
+
+        /* _MAYBE_LAZY_CORO is not a viable micro-op for tier 2 */
 
         case _SAVE_RETURN_OFFSET: {
             break;
