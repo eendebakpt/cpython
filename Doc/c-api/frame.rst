@@ -78,12 +78,16 @@ See also :ref:`Reflection <reflection>`.
 .. c:function:: PyObject* PyFrame_GetGenerator(PyFrameObject *frame)
 
    Get the generator, coroutine, or async generator that owns this frame,
-   or ``NULL`` if this frame is not owned by a generator.
-   Does not raise an exception, even if the return value is ``NULL``.
+   or ``None`` if this frame is not owned by a generator.
+   Does not raise an exception.
 
-   Return a :term:`strong reference`, or ``NULL``.
+   Return a :term:`strong reference`.
 
    .. versionadded:: 3.11
+
+   .. versionchanged:: 3.16
+      May return ``None`` for a coroutine frame before its first suspension;
+      see :attr:`frame.f_generator`.
 
 
 .. c:function:: PyObject* PyFrame_GetGlobals(PyFrameObject *frame)
@@ -98,8 +102,6 @@ See also :ref:`Reflection <reflection>`.
 .. c:function:: int PyFrame_GetLasti(PyFrameObject *frame)
 
    Get the *frame*'s :attr:`~frame.f_lasti` attribute.
-
-   Returns -1 if ``frame.f_lasti`` is ``None``.
 
    .. versionadded:: 3.11
 
@@ -243,3 +245,21 @@ Unless using :pep:`523`, you will not need this.
    Return the currently executing line number, or -1 if there is no line number.
 
    .. versionadded:: 3.12
+
+
+.. c:function:: int PyUnstable_InterpreterFrame_GetLocal(struct _PyInterpreterFrame *frame, Py_ssize_t index, PyObject **result)
+
+   Retrieve the local variable at *index*.
+   To determine the index of a particular variable, use
+   :c:func:`PyUnstable_InterpreterFrame_GetCode` and
+   :c:func:`PyUnstable_Code_GetLocalPlusNames`.
+
+   Cell and free variables are unboxed to their contents.  Free variables are
+   resolved from the function closure, so this also works on a frame that has
+   not started executing.
+
+   * On success, store a new :term:`strong reference` in *result* and return ``1``.
+   * If the slot is unset or hidden, store ``NULL`` in *result* and return ``0``.
+   * On error, raise an exception, store ``NULL`` in *result* and return ``-1``.
+
+   .. versionadded:: 3.16

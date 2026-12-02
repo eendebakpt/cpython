@@ -13,6 +13,7 @@
 #include "pycore_modsupport.h"    // _PyArg_CheckPositional()
 #include "pycore_object.h"        // _PyObject_GC_UNTRACK()
 #include "pycore_opcode_metadata.h" // _PyOpcode_Caches
+#include "pycore_opcode_utils.h"   // GET_AWAITABLE_AWAITED_CALL
 #include "pycore_optimizer.h"     // _Py_Executors_InvalidateDependency()
 #include "pycore_tuple.h"         // _PyTuple_FromPair
 #include "pycore_unicodeobject.h" // _PyUnicode_Equal()
@@ -1453,6 +1454,29 @@ mark_stacks(PyCodeObject *code_obj, int len)
                     stacks[j] = next_stack;
                     stacks[next_i] = next_stack;
                     break;
+                case GET_AWAITABLE:
+                {
+                    /* (lazy_outcome, res) after an awaited call, else (res);
+                     * pushes (iter, NULL, None). After an awaited call it may
+                     * also jump to YIELD_VALUE with (coroutine, NULL, res),
+                     * as left by SEND. */
+                    int awaited_call = oparg & GET_AWAITABLE_AWAITED_CALL;
+                    next_stack = pop_value(next_stack);
+                    if (awaited_call) {
+                        next_stack = pop_value(next_stack);
+                    }
+                    next_stack = push_value(next_stack, Object);
+                    next_stack = push_value(next_stack, Object);
+                    next_stack = push_value(next_stack, Object);
+                    if (awaited_call) {
+                        j = next_i + 1 + INLINE_CACHE_ENTRIES_SEND;
+                        assert(j < len);
+                        assert(stacks[j] == UNINITIALIZED || stacks[j] == next_stack);
+                        stacks[j] = next_stack;
+                    }
+                    stacks[next_i] = next_stack;
+                    break;
+                }
                 case JUMP_FORWARD:
                     j = oparg + i + 1;
                     assert(j < len);
@@ -1673,7 +1697,16 @@ marklines(PyCodeObject *code, int len)
     while (_PyLineTable_NextAddressRange(&bounds)) {
         assert(bounds.ar_start / (int)sizeof(_Py_CODEUNIT) < len);
         if (bounds.ar_line != last_line && bounds.ar_line != -1) {
-            linestarts[bounds.ar_start / sizeof(_Py_CODEUNIT)] = bounds.ar_line;
+            int i = bounds.ar_start / (int)sizeof(_Py_CODEUNIT);
+            _Py_CODEUNIT inst = _Py_GetBaseCodeUnit(code, i);
+            if (inst.op.code == GET_AWAITABLE &&
+                (inst.op.arg & GET_AWAITABLE_AWAITED_CALL))
+            {
+                /* Its lazy outcome slot must hold NULL or an outcome,
+                 * so jump to the SEND that follows it instead. */
+                i++;
+            }
+            linestarts[i] = bounds.ar_line;
             last_line = bounds.ar_line;
         }
     }
@@ -1785,6 +1818,20 @@ frame_lineno_set_impl(PyFrameObject *self, PyObject *value)
             PyErr_SetString(PyExc_SystemError,
                 "unexpected event type");
             return -1;
+    }
+
+    if (!is_suspended) {
+        _Py_CODEUNIT inst = _Py_GetBaseCodeUnit(
+            code, _PyInterpreterFrame_LASTI(self->f_frame));
+        if (inst.op.code == GET_AWAITABLE &&
+            (inst.op.arg & GET_AWAITABLE_AWAITED_CALL))
+        {
+            /* The LINE event of an await, emitted before a lazily run
+             * body starts, when the stack is not as at a line start. */
+            PyErr_SetString(PyExc_ValueError,
+                "can't jump from the await of a lazily run coroutine");
+            return -1;
+        }
     }
 
     int new_lineno;
@@ -2091,7 +2138,9 @@ frame_clear_impl(PyFrameObject *self)
             return NULL;
         }
     }
-    else if (self->f_frame->owner == FRAME_OWNED_BY_THREAD) {
+    else if (self->f_frame->owner == FRAME_OWNED_BY_THREAD ||
+             self->f_frame->owner == FRAME_OWNED_BY_LAZY_CORO)
+    {
         PyErr_SetString(PyExc_RuntimeError,
                         "cannot clear an executing frame");
         return NULL;
@@ -2121,19 +2170,20 @@ frame___sizeof___impl(PyFrameObject *self)
     return PyLong_FromSsize_t(res);
 }
 
+/*[clinic input]
+@critical_section
+frame.__repr__
+[clinic start generated code]*/
+
 static PyObject *
-frame_repr(PyObject *op)
+frame_repr_impl(PyFrameObject *self)
+/*[clinic end generated code: output=6dc361d24ba61076 input=cea0fd14e4749a55]*/
 {
-    PyFrameObject *f = PyFrameObject_CAST(op);
-    PyObject *result;
-    Py_BEGIN_CRITICAL_SECTION(f);
-    int lineno = PyFrame_GetLineNumber(f);
-    PyCodeObject *code = _PyFrame_GetCode(f->f_frame);
-    result = PyUnicode_FromFormat(
+    int lineno = PyFrame_GetLineNumber(self);
+    PyCodeObject *code = _PyFrame_GetCode(self->f_frame);
+    return PyUnicode_FromFormat(
         "<frame at %p, file %R, line %d, code %S>",
-        f, code->co_filename, lineno, code->co_name);
-    Py_END_CRITICAL_SECTION();
-    return result;
+        self, code->co_filename, lineno, code->co_name);
 }
 
 static PyMethodDef frame_methods[] = {
@@ -2323,6 +2373,53 @@ frame_get_var(_PyInterpreterFrame *frame, PyCodeObject *co, int i,
     }
     *pvalue = value;
     return 1;
+}
+
+
+int
+PyUnstable_InterpreterFrame_GetLocal(_PyInterpreterFrame *frame,
+                                     Py_ssize_t index, PyObject **result)
+{
+    PyCodeObject *co = _PyFrame_GetCode(frame);
+    *result = NULL;
+    if (index < 0 || index >= co->co_nlocalsplus) {
+        PyErr_Format(
+            PyExc_IndexError,
+            "PyUnstable_InterpreterFrame_GetLocal: index %zd out of range [0, %d)",
+            index, co->co_nlocalsplus);
+        return -1;
+    }
+
+    int offset = PyUnstable_Code_GetFirstFree(co);  // co_nlocalsplus - co_nfreevars
+    if (index < offset) {
+        // Local or cell variable. frame_get_var unboxes cells and copes with
+        // not-yet-started frames and arguments not yet promoted by MAKE_CELL.
+        if (_PyLocals_GetKind(co->co_localspluskinds, (int)index) & CO_FAST_HIDDEN) {
+            return 0;
+        }
+        PyObject *value = NULL;
+        frame_get_var(frame, co, (int)index, &value);
+        if (value == NULL) {
+            return 0;
+        }
+        *result = value;  // strong reference
+        return 1;
+    }
+
+    // Free variable: read from the function closure rather than localsplus.
+    if ((co->co_flags & CO_OPTIMIZED)
+         && PyStackRef_FunctionCheck(frame->f_funcobj))
+    {
+        PyFunctionObject *func = _PyFrame_GetFunction(frame);
+        PyObject *cell = PyTuple_GET_ITEM(func->func_closure, index - offset);
+        PyObject *value = PyCell_GetRef((PyCellObject *)cell);
+        if (value == NULL) {
+            return 0;
+        }
+        *result = value;
+        return 1;
+    }
+    return 0;
 }
 
 

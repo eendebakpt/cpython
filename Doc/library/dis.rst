@@ -395,9 +395,9 @@ operation is being performed, so the intermediate analysis object isn't useful:
    source line information (if any) is taken directly from the disassembled code
    object.
 
-   The *adaptive* parameter works as it does in :func:`dis`.
+   The *adaptive* parameter works as it does in :func:`~dis.dis`.
 
-   The *show_jit* parameter works as it does in :func:`dis`.
+   The *show_jit* parameter works as it does in :func:`~dis.dis`.
 
    .. versionadded:: 3.4
 
@@ -621,9 +621,13 @@ operations on it as if it was a Python list. The top of the stack corresponds to
 
 .. opcode:: POP_ITER
 
-   Removes the iterator from the top of the stack.
+   Removes the iterator and the value pushed with it by :opcode:`GET_ITER`
+   from the top of the stack.
 
    .. versionadded:: 3.14
+
+   .. versionchanged:: 3.15
+      Two values are now removed.
 
 
 .. opcode:: POP_TOP
@@ -644,10 +648,14 @@ operations on it as if it was a Python list. The top of the stack corresponds to
 
 .. opcode:: END_SEND
 
-   Implements ``del STACK[-2]``.
+   Implements ``del STACK[-3:-1]``.
    Used to clean up when a generator exits.
 
    .. versionadded:: 3.12
+
+   .. versionchanged:: 3.15
+      The receiver and the value pushed with it by :opcode:`GET_ITER` are
+      removed, instead of only the receiver.
 
 
 .. opcode:: COPY (i)
@@ -712,17 +720,23 @@ result back on the stack.
    Implements ``STACK[-1] = ~STACK[-1]``.
 
 
-.. opcode:: GET_ITER
+.. opcode:: GET_ITER (yield_from)
 
-   Implements ``STACK[-1] = iter(STACK[-1])``.
+   Replaces ``STACK[-1]`` with an iterator for it and pushes a second value,
+   which is used by :opcode:`FOR_ITER`, :opcode:`SEND` and :opcode:`POP_ITER`.
 
+   For some built-in sequence types, such as :class:`list` and :class:`tuple`,
+   the object itself is left on the stack as a "virtual iterator" and the
+   index to start iterating from is pushed.  Otherwise, implements
+   ``STACK[-1] = iter(STACK[-1])`` and pushes ``NULL``.
 
-.. opcode:: GET_YIELD_FROM_ITER
+   If *yield_from* is non-zero, the instruction is used for ``yield from``:
+   a :term:`coroutine` object is left as is, unless the current code is
+   a regular generator, in which case :exc:`TypeError` is raised.
 
-   If ``STACK[-1]`` is a :term:`generator iterator` or :term:`coroutine` object
-   it is left as is.  Otherwise, implements ``STACK[-1] = iter(STACK[-1])``.
-
-   .. versionadded:: 3.5
+   .. versionchanged:: 3.15
+      A second value is now pushed after the iterator.  The *yield_from*
+      argument was added, replacing the ``GET_YIELD_FROM_ITER`` instruction.
 
 
 .. opcode:: TO_BOOL
@@ -801,23 +815,43 @@ not have to be) the original ``STACK[-2]``.
 
 **Coroutine opcodes**
 
-.. opcode:: GET_AWAITABLE (where)
+.. opcode:: GET_AWAITABLE (flags)
 
-   Implements ``STACK[-1] = get_awaitable(STACK[-1])``, where ``get_awaitable(o)``
+   Replaces ``STACK[-1]`` with ``get_awaitable(STACK[-1])``, ``NULL`` and
+   ``None``, ready for :opcode:`SEND`. ``get_awaitable(o)``
    returns ``o`` if ``o`` is a coroutine object or a generator object with
    the :data:`~inspect.CO_ITERABLE_COROUTINE` flag, or resolves
    ``o.__await__``.
 
-    If the ``where`` operand is nonzero, it indicates where the instruction
-    occurs:
+   The low two bits of *flags*, if nonzero, indicate where the instruction
+   occurs:
 
-    * ``1``: After a call to ``__aenter__``
-    * ``2``: After a call to ``__aexit__``
+   * ``1``: After a call to ``__aenter__``
+   * ``2``: After a call to ``__aexit__``
+
+   If *flags* has the ``4`` bit set, the instruction follows a call whose
+   result is awaited right away (``await f()``, and the calls of
+   :meth:`~object.__aenter__` and :meth:`~object.__aexit__` in
+   :keyword:`async with`). The compiler pushes an extra ``NULL``, the
+   *lazy outcome*, below the callable of such a call, and the call may run
+   the body of a coroutine function without creating the coroutine object,
+   reporting in the lazy outcome, ``STACK[-2]``, how the body ended.
+   If the lazy outcome is ``NULL``, it is removed and the instruction
+   proceeds as described above. If the body returned, it is removed and
+   execution continues after the :opcode:`END_SEND` of the following
+   :opcode:`SEND` loop. If the body suspended, the coroutine object is
+   created and execution continues at the :opcode:`YIELD_VALUE` of that
+   loop, with ``STACK[-3:]`` set to the coroutine, ``NULL`` and the yielded
+   value.
 
    .. versionadded:: 3.5
 
    .. versionchanged:: 3.11
       Previously, this instruction did not have an oparg.
+
+   .. versionchanged:: next
+      Also pushes ``NULL`` and ``None``, which were previously pushed by
+      separate instructions. Added the awaited call flag.
 
 
 .. opcode:: GET_AITER
@@ -832,10 +866,15 @@ not have to be) the original ``STACK[-2]``.
 
 .. opcode:: GET_ANEXT
 
-   Implement ``STACK.append(get_awaitable(STACK[-1].__anext__()))`` to the stack.
+   Implement ``STACK.append(get_awaitable(STACK[-1].__anext__()))`` to the stack,
+   then push ``NULL`` and ``None``, ready for :opcode:`SEND`.
    See ``GET_AWAITABLE`` for details about ``get_awaitable``.
 
    .. versionadded:: 3.5
+
+   .. versionchanged:: next
+      Also pushes ``NULL`` and ``None``, which were previously pushed by
+      separate instructions.
 
 
 .. opcode:: END_ASYNC_FOR
@@ -1299,7 +1338,7 @@ iterations of the loop.
    * the global ``super``
 
    With respect to its argument, it works similarly to :opcode:`LOAD_ATTR`,
-   except that ``namei`` is shifted left by 2 bits instead of 1.
+   except that ``namei`` is shifted right by 2 bits instead of 1.
 
    The low bit of ``namei`` signals to attempt a method load, as with
    :opcode:`LOAD_ATTR`, which results in pushing ``NULL`` and the loaded method.
@@ -1425,7 +1464,10 @@ iterations of the loop.
 
 .. opcode:: FOR_ITER (delta)
 
-   ``STACK[-1]`` is an :term:`iterator`.  Call its :meth:`~iterator.__next__` method.
+   ``STACK[-2]`` is an :term:`iterator` (or a virtual iterator, see
+   :opcode:`GET_ITER`) and ``STACK[-1]`` is the value pushed with it by
+   :opcode:`GET_ITER`.  Get the next item, calling the iterator's
+   :meth:`~iterator.__next__` method if needed.
    If this yields a new value, push it on the stack (leaving the iterator below
    it).  If the iterator indicates it is :term:`exhausted` then the byte code counter is
    incremented by *delta*.
@@ -1433,13 +1475,21 @@ iterations of the loop.
    .. versionchanged:: 3.12
       Up until 3.11 the iterator was popped when it was exhausted.
 
+   .. versionchanged:: 3.15
+      The iterator is now followed on the stack by the value pushed with it
+      by :opcode:`GET_ITER`.
+
 .. opcode:: LOAD_GLOBAL (namei)
 
    Loads the global named ``co_names[namei>>1]`` onto the stack.
+   If the low bit of ``namei`` is set, a ``NULL`` is pushed onto the stack
+   after the global variable.
 
    .. versionchanged:: 3.11
-      If the low bit of ``namei`` is set, then a ``NULL`` is pushed to the
-      stack before the global variable.
+      The low bit of ``namei`` indicates whether a ``NULL`` is pushed.
+
+   .. versionchanged:: 3.13
+      The ``NULL`` is pushed after the global variable, rather than before it.
 
 .. opcode:: LOAD_FAST (var_num)
 
@@ -1806,14 +1856,20 @@ iterations of the loop.
 
 .. opcode:: SEND (delta)
 
-   Equivalent to ``STACK[-1] = STACK[-2].send(STACK[-1])``. Used in ``yield from``
-   and ``await`` statements.
+   Equivalent to ``STACK[-1] = STACK[-3].send(STACK[-1])``. Used in ``yield from``
+   and ``await`` statements.  ``STACK[-2]`` is the value pushed with the
+   receiver by :opcode:`GET_ITER`; if the receiver is a virtual iterator,
+   it is advanced as by :opcode:`FOR_ITER`.
 
    If the call raises :exc:`StopIteration`, pop the top value from the stack,
    push the exception's ``value`` attribute, and increment the bytecode counter
    by *delta*.
 
    .. versionadded:: 3.11
+
+   .. versionchanged:: 3.15
+      The receiver is now at ``STACK[-3]``, followed by the value pushed with
+      it by :opcode:`GET_ITER`.
 
 
 .. opcode:: HAVE_ARGUMENT

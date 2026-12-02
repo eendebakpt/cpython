@@ -1896,6 +1896,9 @@
                     if (new_frame == NULL) {
                         JUMP_TO_LABEL(error);
                     }
+                    if (IS_AWAITED_CALL() && opcode != INSTRUMENTED_CALL) {
+                        MAYBE_START_LAZY_CORO(new_frame);
+                    }
                     frame->return_offset = 4u ;
                     DISPATCH_INLINED(new_frame);
                 }
@@ -2972,6 +2975,13 @@
                 }
                 ex_frame = PyStackRef_Wrap(new_frame);
             }
+            // _MAYBE_LAZY_CORO
+            {
+                new_frame = ex_frame;
+                if (IS_AWAITED_CALL()) {
+                    MAYBE_START_LAZY_CORO(PyStackRef_Unwrap(new_frame));
+                }
+            }
             // _SAVE_RETURN_OFFSET
             {
                 #if TIER_ONE
@@ -2983,7 +2993,6 @@
             }
             // _PUSH_FRAME
             {
-                new_frame = ex_frame;
                 assert(!IS_PEP523_HOOKED(tstate));
                 _PyInterpreterFrame *temp = PyStackRef_Unwrap(new_frame);
                 _PyFrame_SetStackPointer(frame, stack_pointer);
@@ -3149,6 +3158,9 @@
                         ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
                         if (new_frame == NULL) {
                             JUMP_TO_LABEL(error);
+                        }
+                        if (IS_AWAITED_CALL()) {
+                            MAYBE_START_LAZY_CORO(new_frame);
                         }
                         assert( 2u == 1 + INLINE_CACHE_ENTRIES_CALL_FUNCTION_EX);
                         frame->return_offset = 2u ;
@@ -3465,6 +3477,9 @@
                     _PyFrame_StackPointerInvalidate(frame);
                     if (new_frame == NULL) {
                         JUMP_TO_LABEL(error);
+                    }
+                    if (IS_AWAITED_CALL() && opcode != INSTRUMENTED_CALL_KW) {
+                        MAYBE_START_LAZY_CORO(new_frame);
                     }
                     assert( 4u == 1 + INLINE_CACHE_ENTRIES_CALL_KW);
                     frame->return_offset = 4u ;
@@ -3984,6 +3999,22 @@
                 int err = _PyList_AppendTakeRef((PyListObject *)self_o, PyStackRef_AsPyObjectSteal(arg));
                 UNLOCK_OBJECT(self_o);
                 if (err) {
+                    _PyFrame_SetStackPointer(frame, stack_pointer);
+                    _PyFrame_StackPointerValidate(frame);
+                    _PyStackRef tmp = self;
+                    self = PyStackRef_NULL;
+                    stack_pointer[-2] = self;
+                    PyStackRef_CLOSE(tmp);
+                    _PyFrame_StackPointerInvalidate(frame);
+                    assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                    _PyFrame_StackPointerValidate(frame);
+                    tmp = callable;
+                    callable = PyStackRef_NULL;
+                    stack_pointer[-3] = callable;
+                    PyStackRef_CLOSE(tmp);
+                    _PyFrame_StackPointerInvalidate(frame);
+                    stack_pointer += -3;
+                    ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
                     JUMP_TO_LABEL(error);
                 }
                 c = callable;
@@ -5182,7 +5213,8 @@
             sub_iter = stack_pointer[-4];
             PyObject *exc_value = PyStackRef_AsPyObjectBorrow(exc_value_st);
             #if !_Py_TAIL_CALL_INTERP
-            assert(throwflag);
+
+            assert(throwflag || frame->owner == FRAME_OWNED_BY_LAZY_CORO);
             #endif
             assert(exc_value && PyExceptionInstance_Check(exc_value));
             _PyFrame_SetStackPointer(frame, stack_pointer);
@@ -6783,6 +6815,8 @@
             INSTRUCTION_STATS(GET_ANEXT);
             _PyStackRef aiter;
             _PyStackRef awaitable;
+            _PyStackRef null;
+            _PyStackRef none;
             aiter = stack_pointer[-1];
             _PyFrame_SetStackPointer(frame, stack_pointer);
             _PyFrame_StackPointerValidate(frame);
@@ -6792,8 +6826,12 @@
                 JUMP_TO_LABEL(error);
             }
             awaitable = PyStackRef_FromPyObjectSteal(awaitable_o);
+            null = PyStackRef_NULL;
+            none = PyStackRef_None;
             stack_pointer[0] = awaitable;
-            stack_pointer += 1;
+            stack_pointer[1] = null;
+            stack_pointer[2] = none;
+            stack_pointer += 3;
             ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
             DISPATCH();
         }
@@ -6806,25 +6844,108 @@
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(GET_AWAITABLE);
+            _PyStackRef *lazy_outcome;
+            _PyStackRef res;
+            _PyStackRef value;
             _PyStackRef iterable;
             _PyStackRef iter;
-            iterable = stack_pointer[-1];
-            _PyFrame_SetStackPointer(frame, stack_pointer);
-            _PyFrame_StackPointerValidate(frame);
-            PyObject *iter_o = _PyEval_GetAwaitable(PyStackRef_AsPyObjectBorrow(iterable), oparg);
-            _PyFrame_StackPointerInvalidate(frame);
-            stack_pointer += -1;
-            ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
-            _PyFrame_SetStackPointer(frame, stack_pointer);
-            _PyFrame_StackPointerValidate(frame);
-            PyStackRef_CLOSE(iterable);
-            _PyFrame_StackPointerInvalidate(frame);
-            if (iter_o == NULL) {
-                JUMP_TO_LABEL(error);
+            _PyStackRef null;
+            _PyStackRef none;
+            // _LAZY_CALL_OUTCOME
+            {
+                res = stack_pointer[-1];
+                lazy_outcome = &stack_pointer[-1 - ((oparg >> 2) & 1)];
+                if (oparg & GET_AWAITABLE_AWAITED_CALL) {
+                    _PyStackRef *slot = &stack_pointer[-2];
+                    assert(slot == lazy_outcome);
+                    (void)lazy_outcome;
+                    _PyStackRef outcome = *slot;
+                    if (PyStackRef_IsTaggedInt(outcome)) {
+                        *slot = PyStackRef_NULL;
+                        _PyFrame_SetStackPointer(frame, stack_pointer);
+                        _PyFrame_StackPointerValidate(frame);
+                        assert(_Py_GetBaseCodeUnit(_PyFrame_GetCode(frame),
+                               (int)(next_instr - _PyFrame_GetBytecode(frame))).op.code == SEND);
+                        _PyFrame_StackPointerInvalidate(frame);
+                        _Py_CODEUNIT *end_send = next_instr + 1 + INLINE_CACHE_ENTRIES_SEND + next_instr->op.arg;
+                        if (end_send->op.code != END_SEND) {
+                            assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                            _PyFrame_StackPointerValidate(frame);
+                            int err = monitor_stop_iteration(tstate, frame, end_send,
+                                PyStackRef_AsPyObjectBorrow(res));
+                            _PyFrame_StackPointerInvalidate(frame);
+                            if (err) {
+                                JUMP_TO_LABEL(error);
+                            }
+                        }
+                        _PyStackRef v = res;
+                        stack_pointer[-2] = v;
+                        stack_pointer -= 1;
+                        next_instr = end_send + 1;
+                        DISPATCH();
+                    }
+                    else if (!PyStackRef_IsNull(outcome)) {
+                        _PyInterpreterFrame *lazy_frame = PyStackRef_Unwrap(outcome);
+                        *slot = PyStackRef_NULL;
+                        _PyFrame_SetStackPointer(frame, stack_pointer);
+                        _PyFrame_StackPointerValidate(frame);
+                        PyGenObject *gen = _PyEval_MaterializeLazyCoro(tstate, lazy_frame);
+                        _PyFrame_StackPointerInvalidate(frame);
+                        _PyStackRef v = res;
+                        if (gen == NULL) {
+                            stack_pointer[-1] = PyStackRef_NULL;
+                            assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                            _PyFrame_StackPointerValidate(frame);
+                            frame = _PyEval_ThrowIntoLazyCoro(tstate, lazy_frame, v);
+                            _PyFrame_StackPointerInvalidate(frame);
+                            next_instr = frame->instr_ptr;
+                            LOAD_SP();
+                            JUMP_TO_LABEL(error);
+                        }
+                        stack_pointer[-2] = PyStackRef_FromPyObjectStealMortal((PyObject *)gen);
+                        stack_pointer[-1] = PyStackRef_NULL;
+                        stack_pointer[0] = v;
+                        stack_pointer += 1;
+                        next_instr += 1 + INLINE_CACHE_ENTRIES_SEND;
+                        DISPATCH();
+                    }
+                }
             }
-            iter = PyStackRef_FromPyObjectSteal(iter_o);
+            // _POP_LAZY_OUTCOME
+            {
+                assert(!(oparg & GET_AWAITABLE_AWAITED_CALL) ||
+                   PyStackRef_IsNull(lazy_outcome[0]));
+                (void)lazy_outcome;
+                value = res;
+            }
+            // _GET_AWAITABLE
+            {
+                iterable = value;
+                stack_pointer[-1 - ((oparg >> 2) & 1)] = iterable;
+                stack_pointer += -((oparg >> 2) & 1);
+                ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                _PyFrame_SetStackPointer(frame, stack_pointer);
+                _PyFrame_StackPointerValidate(frame);
+                PyObject *iter_o = _PyEval_GetAwaitable(PyStackRef_AsPyObjectBorrow(iterable),
+                    oparg & GET_AWAITABLE_WHERE_MASK);
+                _PyFrame_StackPointerInvalidate(frame);
+                stack_pointer += -1;
+                ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                _PyFrame_SetStackPointer(frame, stack_pointer);
+                _PyFrame_StackPointerValidate(frame);
+                PyStackRef_CLOSE(iterable);
+                _PyFrame_StackPointerInvalidate(frame);
+                if (iter_o == NULL) {
+                    JUMP_TO_LABEL(error);
+                }
+                iter = PyStackRef_FromPyObjectSteal(iter_o);
+                null = PyStackRef_NULL;
+                none = PyStackRef_None;
+            }
             stack_pointer[0] = iter;
-            stack_pointer += 1;
+            stack_pointer[1] = null;
+            stack_pointer[2] = none;
+            stack_pointer += 3;
             ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
             DISPATCH();
         }
@@ -7172,6 +7293,9 @@
                     if (new_frame == NULL) {
                         JUMP_TO_LABEL(error);
                     }
+                    if (IS_AWAITED_CALL() && opcode != INSTRUMENTED_CALL) {
+                        MAYBE_START_LAZY_CORO(new_frame);
+                    }
                     frame->return_offset = 4u ;
                     DISPATCH_INLINED(new_frame);
                 }
@@ -7339,6 +7463,9 @@
                         if (new_frame == NULL) {
                             JUMP_TO_LABEL(error);
                         }
+                        if (IS_AWAITED_CALL()) {
+                            MAYBE_START_LAZY_CORO(new_frame);
+                        }
                         assert( 2u == 1 + INLINE_CACHE_ENTRIES_CALL_FUNCTION_EX);
                         frame->return_offset = 2u ;
                         DISPATCH_INLINED(new_frame);
@@ -7490,6 +7617,9 @@
                     _PyFrame_StackPointerInvalidate(frame);
                     if (new_frame == NULL) {
                         JUMP_TO_LABEL(error);
+                    }
+                    if (IS_AWAITED_CALL() && opcode != INSTRUMENTED_CALL_KW) {
+                        MAYBE_START_LAZY_CORO(new_frame);
                     }
                     assert( 4u == 1 + INLINE_CACHE_ENTRIES_CALL_KW);
                     frame->return_offset = 4u ;
@@ -8268,6 +8398,9 @@
             _PyStackRef val;
             _PyStackRef value;
             _PyStackRef retval;
+            // _CHECK_LAZY_CORO
+            {
+            }
             // _YIELD_VALUE_EVENT
             {
                 val = stack_pointer[-1];
@@ -8301,7 +8434,6 @@
                 retval = value;
                 assert(frame->owner != FRAME_OWNED_BY_INTERPRETER);
                 frame->instr_ptr++;
-                PyGenObject *gen = _PyGen_GetGeneratorFromFrame(frame);
                 assert(FRAME_SUSPENDED_YIELD_FROM == FRAME_SUSPENDED + 1);
                 assert(oparg == 0 || oparg == 1);
                 _PyStackRef temp = retval;
@@ -8310,29 +8442,41 @@
                 _PyFrame_SetStackPointer(frame, stack_pointer);
                 _PyFrame_StackPointerValidate(frame);
                 DTRACE_FUNCTION_RETURN();
-                tstate->exc_info = gen->gi_exc_state.previous_item;
-                gen->gi_exc_state.previous_item = NULL;
-                _Py_LeaveRecursiveCallPy(tstate);
-                _PyInterpreterFrame *gen_frame = frame;
-                _PyThreadState_UpdateLastProfiledFrame(tstate, gen_frame, gen_frame->previous);
-                frame = tstate->current_frame = frame->previous;
-                gen_frame->previous = NULL;
-                ((_PyThreadStateImpl *)tstate)->generator_return_kind = GENERATOR_YIELD;
-                FT_ATOMIC_STORE_INT8_RELEASE(gen->gi_frame_state, FRAME_SUSPENDED + oparg);
+                int offset = 1 + INLINE_CACHE_ENTRIES_SEND;
+                if (frame->owner == FRAME_OWNED_BY_LAZY_CORO) {
+                    assert(oparg == 1);
+                    frame = _PyEval_SuspendLazyCoro(tstate, frame);
+                    offset = 0;
+                }
+                else {
+                    PyGenObject *gen = _PyGen_GetGeneratorFromFrame(frame);
+                    tstate->exc_info = gen->gi_exc_state.previous_item;
+                    gen->gi_exc_state.previous_item = NULL;
+                    _Py_LeaveRecursiveCallPy(tstate);
+                    _PyInterpreterFrame *gen_frame = frame;
+                    _PyThreadState_UpdateLastProfiledFrame(tstate, gen_frame, gen_frame->previous);
+                    frame = tstate->current_frame = frame->previous;
+                    gen_frame->previous = NULL;
+                    ((_PyThreadStateImpl *)tstate)->generator_return_kind = GENERATOR_YIELD;
+                    FT_ATOMIC_STORE_INT8_RELEASE(gen->gi_frame_state, FRAME_SUSPENDED + oparg);
+                }
                 assert(INLINE_CACHE_ENTRIES_SEND == INLINE_CACHE_ENTRIES_FOR_ITER);
                 #if TIER_ONE && defined(Py_DEBUG)
                 if (!PyStackRef_IsNone(frame->f_executable)) {
                     Py_ssize_t i = frame->instr_ptr - _PyFrame_GetBytecode(frame);
                     assert(i >= 0 && i <= INT_MAX);
                     int opcode = _Py_GetBaseCodeUnit(_PyFrame_GetCode(frame), (int)i).op.code;
-                    assert(opcode == SEND || opcode == FOR_ITER);
+                    assert(offset == 0 ? opcode == GET_AWAITABLE
+                    : (opcode == SEND || opcode == FOR_ITER));
                 }
                 #endif
                 stack_pointer = _PyFrame_GetStackPointer(frame);
                 _PyFrame_StackPointerInvalidate(frame);
-                LOAD_IP(1 + INLINE_CACHE_ENTRIES_SEND);
+                LOAD_IP(offset);
                 value = temp;
-                LLTRACE_RESUME_FRAME();
+                if (offset != 0) {
+                    LLTRACE_RESUME_FRAME();
+                }
             }
             stack_pointer[0] = value;
             stack_pointer += 1;
@@ -9215,7 +9359,7 @@
                 uint32_t dict_version = read_u32(&this_instr[2].cache);
                 uint16_t index = read_u16(&this_instr[4].cache);
                 PyObject *owner_o = PyStackRef_AsPyObjectBorrow(owner);
-                if (Py_TYPE(owner_o)->tp_getattro != PyModule_Type.tp_getattro) {
+                if (!PyModule_CheckExact(owner_o)) {
                     UPDATE_MISS_STATS(LOAD_ATTR);
                     assert(_PyOpcode_Deopt[opcode] == (LOAD_ATTR));
                     JUMP_TO_PREDICTED(LOAD_ATTR);
@@ -10104,7 +10248,7 @@
                     assert(_PyOpcode_Deopt[opcode] == (LOAD_GLOBAL));
                     JUMP_TO_PREDICTED(LOAD_GLOBAL);
                 }
-                #if Py_GIL_DISABLED
+                #ifdef Py_GIL_DISABLED
                 int increfed = _Py_TryIncrefCompareStackRef(&entries[index].me_value, res_o, &res);
                 if (!increfed) {
                     UPDATE_MISS_STATS(LOAD_GLOBAL);
@@ -10171,7 +10315,7 @@
                     assert(_PyOpcode_Deopt[opcode] == (LOAD_GLOBAL));
                     JUMP_TO_PREDICTED(LOAD_GLOBAL);
                 }
-                #if Py_GIL_DISABLED
+                #ifdef Py_GIL_DISABLED
                 int increfed = _Py_TryIncrefCompareStackRef(&entries[index].me_value, res_o, &res);
                 if (!increfed) {
                     UPDATE_MISS_STATS(LOAD_GLOBAL);
@@ -11425,32 +11569,72 @@
             _PyStackRef res;
             assert(PyStackRef_FunctionCheck(frame->f_funcobj));
             PyFunctionObject *func = (PyFunctionObject *)PyStackRef_AsPyObjectBorrow(frame->f_funcobj);
-            _PyFrame_SetStackPointer(frame, stack_pointer);
-            _PyFrame_StackPointerValidate(frame);
-            PyGenObject *gen = (PyGenObject *)_Py_MakeCoro(func);
-            _PyFrame_StackPointerInvalidate(frame);
-            if (gen == NULL) {
-                JUMP_TO_LABEL(error);
+            _PyErr_StackItem *exc_info = NULL;
+            #if TIER_ONE
+            if (frame->lazy_coro == LAZY_CORO_REQUESTED) {
+                _PyFrame_SetStackPointer(frame, stack_pointer);
+                _PyFrame_StackPointerValidate(frame);
+                exc_info = (_PyErr_StackItem *)_PyThreadState_PushFrame(
+                    tstate, sizeof(_PyErr_StackItem) / sizeof(PyObject *));
+                _PyFrame_StackPointerInvalidate(frame);
+                if (exc_info == NULL) {
+                    assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                    _PyFrame_StackPointerValidate(frame);
+                    _PyErr_Clear(tstate);
+                    _PyFrame_StackPointerInvalidate(frame);
+                }
             }
-            assert(STACK_LEVEL() <= 2);
-            assert(stack_pointer == _PyFrame_GetStackPointer(frame));
-            _PyFrame_StackPointerValidate(frame);
-            _PyInterpreterFrame *gen_frame = &gen->gi_iframe;
-            frame->instr_ptr++;
-            _PyFrame_Copy(frame, gen_frame);
-            assert(frame->frame_obj == NULL);
-            gen->gi_frame_state = FRAME_CREATED;
-            gen_frame->owner = FRAME_OWNED_BY_GENERATOR;
-            _Py_LeaveRecursiveCallPy(tstate);
-            _PyInterpreterFrame *prev = frame->previous;
-            _PyThreadState_UpdateLastProfiledFrame(tstate, frame, prev);
-            _PyThreadState_PopFrame(tstate, frame);
-            frame = tstate->current_frame = prev;
-            LOAD_IP(frame->return_offset);
-            stack_pointer = _PyFrame_GetStackPointer(frame);
-            _PyFrame_StackPointerInvalidate(frame);
-            res = PyStackRef_FromPyObjectStealMortal((PyObject *)gen);
-            LLTRACE_RESUME_FRAME();
+            #endif
+            if (exc_info != NULL) {
+                exc_info->exc_value = NULL;
+                exc_info->previous_item = tstate->exc_info;
+                tstate->exc_info = exc_info;
+                frame->owner = FRAME_OWNED_BY_LAZY_CORO;
+                _PyInterpreterFrame *caller = frame->previous;
+                caller->instr_ptr += caller->return_offset;
+                caller->return_offset = 0;
+                _Py_CODEUNIT *send = caller->instr_ptr + 1;
+                if (send->op.code == INSTRUMENTED_LINE && !tstate->tracing) {
+                    _PyFrame_SetStackPointer(frame, stack_pointer);
+                    _PyFrame_StackPointerValidate(frame);
+                    int err = _Py_call_instrumentation_line(
+                        tstate, caller, send, caller->instr_ptr) < 0;
+                    _PyFrame_StackPointerInvalidate(frame);
+                    if (err) {
+                        JUMP_TO_LABEL(error);
+                    }
+                }
+                res = PyStackRef_None;
+            }
+            else {
+                frame->lazy_coro = 0;
+                _PyFrame_SetStackPointer(frame, stack_pointer);
+                _PyFrame_StackPointerValidate(frame);
+                PyGenObject *gen = (PyGenObject *)_Py_MakeCoro(func);
+                _PyFrame_StackPointerInvalidate(frame);
+                if (gen == NULL) {
+                    JUMP_TO_LABEL(error);
+                }
+                assert(STACK_LEVEL() <= 2);
+                assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                _PyFrame_StackPointerValidate(frame);
+                _PyInterpreterFrame *gen_frame = &gen->gi_iframe;
+                frame->instr_ptr++;
+                _PyFrame_Copy(frame, gen_frame);
+                assert(frame->frame_obj == NULL);
+                gen->gi_frame_state = FRAME_CREATED;
+                gen_frame->owner = FRAME_OWNED_BY_GENERATOR;
+                _Py_LeaveRecursiveCallPy(tstate);
+                _PyInterpreterFrame *prev = frame->previous;
+                _PyThreadState_UpdateLastProfiledFrame(tstate, frame, prev);
+                _PyThreadState_PopFrame(tstate, frame);
+                frame = tstate->current_frame = prev;
+                LOAD_IP(frame->return_offset);
+                stack_pointer = _PyFrame_GetStackPointer(frame);
+                _PyFrame_StackPointerInvalidate(frame);
+                res = PyStackRef_FromPyObjectStealMortal((PyObject *)gen);
+                LLTRACE_RESUME_FRAME();
+            }
             stack_pointer[0] = res;
             stack_pointer += 1;
             ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
@@ -12816,6 +13000,18 @@
             stack_pointer = result.stack_pointer;
             _Py_CODEUNIT *target = result.next_instr;
             if (target == NULL) {
+                if (stack_pointer == NULL) {
+                    // The case pushed a frame (SWITCH_OP_PUSH_FRAME).
+                    frame = tstate->current_frame;
+                    CALL_STAT_INC(inlined_py_calls);
+                    JUMP_TO_LABEL(start_frame);
+                }
+                if (tstate->current_frame != frame) {
+                    // The case entered a frame (SWITCH_OP_ENTER_FRAME).
+                    frame = tstate->current_frame;
+                    next_instr = frame->instr_ptr;
+                    DISPATCH();
+                }
                 // Point into the instruction, as the generic instruction would.
                 next_instr = this_instr + 1 + _PyOpcode_Caches[_PySwitchOp_Deopt[switch_case]];
                 JUMP_TO_LABEL(error);
@@ -13629,6 +13825,9 @@
             opcode = YIELD_VALUE;
             _PyStackRef value;
             _PyStackRef retval;
+            // _CHECK_LAZY_CORO
+            {
+            }
             // _MAKE_HEAP_SAFE
             {
                 value = stack_pointer[-1];
@@ -13639,7 +13838,6 @@
                 retval = value;
                 assert(frame->owner != FRAME_OWNED_BY_INTERPRETER);
                 frame->instr_ptr++;
-                PyGenObject *gen = _PyGen_GetGeneratorFromFrame(frame);
                 assert(FRAME_SUSPENDED_YIELD_FROM == FRAME_SUSPENDED + 1);
                 assert(oparg == 0 || oparg == 1);
                 _PyStackRef temp = retval;
@@ -13648,29 +13846,41 @@
                 _PyFrame_SetStackPointer(frame, stack_pointer);
                 _PyFrame_StackPointerValidate(frame);
                 DTRACE_FUNCTION_RETURN();
-                tstate->exc_info = gen->gi_exc_state.previous_item;
-                gen->gi_exc_state.previous_item = NULL;
-                _Py_LeaveRecursiveCallPy(tstate);
-                _PyInterpreterFrame *gen_frame = frame;
-                _PyThreadState_UpdateLastProfiledFrame(tstate, gen_frame, gen_frame->previous);
-                frame = tstate->current_frame = frame->previous;
-                gen_frame->previous = NULL;
-                ((_PyThreadStateImpl *)tstate)->generator_return_kind = GENERATOR_YIELD;
-                FT_ATOMIC_STORE_INT8_RELEASE(gen->gi_frame_state, FRAME_SUSPENDED + oparg);
+                int offset = 1 + INLINE_CACHE_ENTRIES_SEND;
+                if (frame->owner == FRAME_OWNED_BY_LAZY_CORO) {
+                    assert(oparg == 1);
+                    frame = _PyEval_SuspendLazyCoro(tstate, frame);
+                    offset = 0;
+                }
+                else {
+                    PyGenObject *gen = _PyGen_GetGeneratorFromFrame(frame);
+                    tstate->exc_info = gen->gi_exc_state.previous_item;
+                    gen->gi_exc_state.previous_item = NULL;
+                    _Py_LeaveRecursiveCallPy(tstate);
+                    _PyInterpreterFrame *gen_frame = frame;
+                    _PyThreadState_UpdateLastProfiledFrame(tstate, gen_frame, gen_frame->previous);
+                    frame = tstate->current_frame = frame->previous;
+                    gen_frame->previous = NULL;
+                    ((_PyThreadStateImpl *)tstate)->generator_return_kind = GENERATOR_YIELD;
+                    FT_ATOMIC_STORE_INT8_RELEASE(gen->gi_frame_state, FRAME_SUSPENDED + oparg);
+                }
                 assert(INLINE_CACHE_ENTRIES_SEND == INLINE_CACHE_ENTRIES_FOR_ITER);
                 #if TIER_ONE && defined(Py_DEBUG)
                 if (!PyStackRef_IsNone(frame->f_executable)) {
                     Py_ssize_t i = frame->instr_ptr - _PyFrame_GetBytecode(frame);
                     assert(i >= 0 && i <= INT_MAX);
                     int opcode = _Py_GetBaseCodeUnit(_PyFrame_GetCode(frame), (int)i).op.code;
-                    assert(opcode == SEND || opcode == FOR_ITER);
+                    assert(offset == 0 ? opcode == GET_AWAITABLE
+                    : (opcode == SEND || opcode == FOR_ITER));
                 }
                 #endif
                 stack_pointer = _PyFrame_GetStackPointer(frame);
                 _PyFrame_StackPointerInvalidate(frame);
-                LOAD_IP(1 + INLINE_CACHE_ENTRIES_SEND);
+                LOAD_IP(offset);
                 value = temp;
-                LLTRACE_RESUME_FRAME();
+                if (offset != 0) {
+                    LLTRACE_RESUME_FRAME();
+                }
             }
             stack_pointer[0] = value;
             stack_pointer += 1;
@@ -13841,6 +14051,17 @@ JUMP_TO_LABEL(error);
             next_instr = frame->instr_ptr;
             stack_pointer = _PyFrame_GetStackPointer(frame);
             _PyFrame_StackPointerInvalidate(frame);
+            if (next_instr->op.code == SWITCH_OP &&
+                _PySwitchOp_Case(next_instr) == SWITCH_CASE_FOR_ITER_MAP &&
+                _PyErr_ExceptionMatches(tstate, PyExc_StopIteration))
+            {
+                assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                _PyFrame_StackPointerValidate(frame);
+                _PyErr_Clear(tstate);
+                _PyFrame_StackPointerInvalidate(frame);
+                next_instr += 2 + INLINE_CACHE_ENTRIES_FOR_ITER + next_instr->op.arg;
+                DISPATCH();
+            }
             JUMP_TO_LABEL(error);
         }
 

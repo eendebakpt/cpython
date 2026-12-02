@@ -4,6 +4,7 @@
 
 #include "pycore_bytesobject.h"   // _PyBytes_Concat
 #include "pycore_call.h"          // _Py_METH_CALL_FLAGS
+#include "pycore_ceval.h"        // _PyMapObject
 #include "pycore_code.h"
 #include "pycore_critical_section.h"
 #include "pycore_descrobject.h"   // _PyMethodWrapper_Type
@@ -30,7 +31,7 @@
  * InternalDocs/interpreter.md `Specialization` section.
  */
 
-#if Py_STATS
+#ifdef Py_STATS
 #define SPECIALIZATION_FAIL(opcode, kind) \
 do { \
     PyStats *s = _PyStats_GET(); \
@@ -42,7 +43,7 @@ do { \
 } while (0)
 #else
 #  define SPECIALIZATION_FAIL(opcode, kind) ((void)0)
-#endif  // Py_STATS
+#endif  // !Py_STATS
 
 static void
 fixup_getiter(_Py_CODEUNIT *instruction, int flags)
@@ -1062,7 +1063,7 @@ _Py_Specialize_LoadAttr(_PyStackRef owner_st, _Py_CODEUNIT *instr, PyObject *nam
         SPECIALIZATION_FAIL(LOAD_ATTR, SPEC_FAIL_OTHER);
         fail = true;
     }
-    else if (Py_TYPE(owner)->tp_getattro == PyModule_Type.tp_getattro) {
+    else if (PyModule_CheckExact(owner)) {
         fail = specialize_module_load_attr(owner, instr, name);
     }
     else if (PyType_Check(owner)) {
@@ -1810,6 +1811,16 @@ specialize_method_descriptor(PyMethodDescrObject *descr, PyObject *self_or_null,
     return 0;
 }
 
+static bool
+is_awaited_coroutine_call(_Py_CODEUNIT *instr, int cache_entries,
+                          PyCodeObject *code)
+{
+    _Py_CODEUNIT next = instr[1 + cache_entries];
+    return (next.op.code == GET_AWAITABLE &&
+            (next.op.arg & GET_AWAITABLE_AWAITED_CALL) &&
+            (code->co_flags & CO_COROUTINE));
+}
+
 static int
 specialize_py_call(PyFunctionObject *func, _Py_CODEUNIT *instr, int nargs,
                    bool bound_method)
@@ -1840,8 +1851,18 @@ specialize_py_call(PyFunctionObject *func, _Py_CODEUNIT *instr, int nargs,
         return -1;
     }
     write_u32(cache->func_version, version);
-    uint8_t opcode;
-    if (argcount == nargs + bound_method) {
+    int opcode;
+    if (is_awaited_coroutine_call(instr, INLINE_CACHE_ENTRIES_CALL, code)) {
+        if (argcount == nargs + bound_method) {
+            opcode = bound_method ? CALL_BOUND_METHOD_EXACT_ARGS_AWAITED
+                                  : CALL_PY_EXACT_ARGS_AWAITED;
+        }
+        else {
+            opcode = bound_method ? CALL_BOUND_METHOD_GENERAL_AWAITED
+                                  : CALL_PY_GENERAL_AWAITED;
+        }
+    }
+    else if (argcount == nargs + bound_method) {
         opcode =
             bound_method ? CALL_BOUND_METHOD_EXACT_ARGS : CALL_PY_EXACT_ARGS;
     }
@@ -1879,7 +1900,13 @@ specialize_py_call_kw(PyFunctionObject *func, _Py_CODEUNIT *instr, int nargs,
         return -1;
     }
     write_u32(cache->func_version, version);
-    specialize(instr, bound_method ? CALL_KW_BOUND_METHOD : CALL_KW_PY);
+    if (is_awaited_coroutine_call(instr, INLINE_CACHE_ENTRIES_CALL_KW, code)) {
+        specialize(instr, bound_method ? CALL_KW_BOUND_METHOD_AWAITED
+                                       : CALL_KW_PY_AWAITED);
+    }
+    else {
+        specialize(instr, bound_method ? CALL_KW_BOUND_METHOD : CALL_KW_PY);
+    }
     return 0;
 }
 
@@ -2447,7 +2474,7 @@ _Py_Specialize_BinaryOp(_PyStackRef lhs_st, _PyStackRef rhs_st, _Py_CODEUNIT *in
     assert(_PyOpcode_Caches[BINARY_OP] == INLINE_CACHE_ENTRIES_BINARY_OP);
 
     _PyBinaryOpCache *cache = (_PyBinaryOpCache *)(instr + 1);
-    if (instr->op.code == BINARY_OP_EXTEND) {
+    if (FT_ATOMIC_LOAD_UINT8_RELAXED(instr->op.code) == BINARY_OP_EXTEND) {
         write_ptr(cache->external_cache, NULL);
     }
 
@@ -2886,6 +2913,20 @@ _Py_Specialize_ForIter(_PyStackRef iter, _PyStackRef null_or_index, _Py_CODEUNIT
             specialize(instr, FOR_ITER_GEN);
             return;
         }
+        else if (tp == &PyMap_Type) {
+            _PyMapObject *lz = (_PyMapObject *)iter_o;
+            // oparg <= 255: the unwinding code reads the jump offset
+            // of FOR_ITER_MAP without EXTENDED_ARG.
+            if (PyTuple_GET_SIZE(lz->iters) == 1
+                && oparg <= 255
+                && Py_TYPE(lz->func) == &PyFunction_Type
+                && kind_specialization_enabled()
+                && _PyInterpreterState_IsSpecializationEnabled(_PyInterpreterState_GET()))
+            {
+                specialize(instr, FOR_ITER_MAP);
+                return;
+            }
+        }
     }
     else {
         if (tp->_tp_iteritem != NULL) {
@@ -3168,7 +3209,8 @@ _Py_Specialize_GetIter(_PyStackRef iterable, _Py_CODEUNIT *instr)
 void
 _Py_Specialize_Resume(_Py_CODEUNIT *instr, PyThreadState *tstate, _PyInterpreterFrame *frame)
 {
-    if (tstate->tracing == 0 && instr->op.code == RESUME) {
+    if (tstate->tracing == 0 &&
+        FT_ATOMIC_LOAD_UINT8_RELAXED(instr->op.code) == RESUME) {
         if (tstate->interp->jit) {
             PyCodeObject *co = (PyCodeObject *)PyStackRef_AsPyObjectBorrow(frame->f_executable);
             if (co != NULL &&

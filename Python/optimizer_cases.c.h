@@ -2024,6 +2024,8 @@
         case _GET_ANEXT: {
             JitOptRef aiter;
             JitOptRef awaitable;
+            JitOptRef null;
+            JitOptRef none;
             aiter = stack_pointer[-1];
             if (sym_matches_type(aiter, &PyAsyncGen_Type)) {
                 awaitable = sym_new_type(ctx, &_PyAsyncGenASend_Type);
@@ -2031,17 +2033,46 @@
             else {
                 awaitable = sym_new_not_null(ctx);
             }
-            CHECK_STACK_BOUNDS(1);
+            null = PyJitRef_Borrow(sym_new_null(ctx));
+            none = PyJitRef_Borrow(sym_new_const(ctx, Py_None));
+            CHECK_STACK_BOUNDS(3);
             stack_pointer[0] = awaitable;
-            stack_pointer += 1;
+            stack_pointer[1] = null;
+            stack_pointer[2] = none;
+            stack_pointer += 3;
             ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
             break;
         }
 
         case _GET_AWAITABLE: {
             JitOptRef iter;
+            JitOptRef null;
+            JitOptRef none;
             iter = sym_new_not_null(ctx);
+            null = PyJitRef_Borrow(sym_new_null(ctx));
+            none = PyJitRef_Borrow(sym_new_const(ctx, Py_None));
+            CHECK_STACK_BOUNDS(2);
             stack_pointer[-1] = iter;
+            stack_pointer[0] = null;
+            stack_pointer[1] = none;
+            stack_pointer += 2;
+            ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+            break;
+        }
+
+        /* _LAZY_CALL_OUTCOME is not a viable micro-op for tier 2 */
+
+        case _GUARD_LAZY_OUTCOME_NULL: {
+            break;
+        }
+
+        case _POP_LAZY_OUTCOME: {
+            JitOptRef value;
+            value = sym_new_not_null(ctx);
+            CHECK_STACK_BOUNDS(-((oparg >> 2) & 1));
+            stack_pointer[-1 - ((oparg >> 2) & 1)] = value;
+            stack_pointer += -((oparg >> 2) & 1);
+            ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
             break;
         }
 
@@ -2112,6 +2143,12 @@
             stack_pointer[-3] = asend;
             stack_pointer[-2] = null_out;
             stack_pointer[-1] = retval;
+            break;
+        }
+
+        /* _CHECK_LAZY_CORO is not a viable micro-op for tier 2 */
+
+        case _GUARD_NOT_LAZY_CORO: {
             break;
         }
 
@@ -4452,6 +4489,8 @@
             break;
         }
 
+        /* _START_LAZY_CORO is not a viable micro-op for tier 2 */
+
         case _GUARD_NOS_NULL: {
             JitOptRef null;
             null = stack_pointer[-2];
@@ -5770,6 +5809,8 @@
             (void)framesize;
             break;
         }
+
+        /* _MAYBE_LAZY_CORO is not a viable micro-op for tier 2 */
 
         case _SAVE_RETURN_OFFSET: {
             break;

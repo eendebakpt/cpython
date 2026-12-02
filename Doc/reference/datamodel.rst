@@ -863,7 +863,8 @@ determined by the C function. Special read-only attributes:
 * :attr:`!__doc__` is the function's documentation string, or ``None`` if
   unavailable. See :attr:`function.__doc__`.
 * :attr:`!__name__` is the function's name. See :attr:`function.__name__`.
-* :attr:`!__self__` is set to ``None`` (but see the next item).
+* :attr:`!__self__` is the module object the function was defined in or
+  ``None`` if unavailable.
 * :attr:`!__module__` is the name of
   the module the function was defined in or ``None`` if unavailable.
   See :attr:`function.__module__`.
@@ -1735,9 +1736,21 @@ Special read-only attributes
 
    * - .. attribute:: frame.f_generator
      - The :term:`generator` or :term:`coroutine` object that owns this frame,
-       or ``None`` if the frame is a normal function.
+       or ``None`` if the frame is a normal function or if the generator
+       is not materialized yet.
+
+       .. impl-detail::
+
+          A coroutine that is awaited as soon as it is called
+          (``await coro_func()``) may run without a coroutine object until
+          it first suspends, so this attribute is ``None`` before that.
+          Use :attr:`~codeobject.co_flags` of :attr:`frame.f_code` to tell
+          coroutine frames apart from normal function frames.
 
        .. versionadded:: 3.14
+
+       .. versionchanged:: 3.16
+          May be ``None`` for a coroutine frame before its first suspension.
 
 .. index::
    single: f_trace (frame attribute)
@@ -2990,6 +3003,8 @@ explored include enum, logging, interface checking, automatic delegation,
 automatic property creation, proxies, frameworks, and automatic resource
 locking/synchronization.
 
+
+.. _customize-instance-subclass-checks:
 
 Customizing instance and subclass checks
 ----------------------------------------

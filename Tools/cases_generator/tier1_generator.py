@@ -8,6 +8,7 @@ import argparse
 from analyzer import (
     CodeSection,
     Analysis,
+    Label,
     Instruction,
     Uop,
     Part,
@@ -275,6 +276,24 @@ class SwitchFunctionEmitter(SwitchEmitter):
 
     deopt_macro = "SWITCH_OP_DEOPT_RETURN"
 
+    def __init__(self, out: CWriter, labels: dict[str, Label]):
+        super().__init__(out, labels)
+        self._replacers["DISPATCH_INLINED"] = self.dispatch_inlined
+
+    def dispatch_inlined(
+        self,
+        tkn: Token,
+        tkn_iter: TokenIterator,
+        uop: CodeSection,
+        storage: Storage,
+        inst: Instruction | None,
+    ) -> bool:
+        # The case cannot enter the new frame itself: SWITCH_OP does.
+        self.out.emit_at("SWITCH_OP_PUSH_FRAME", tkn)
+        emit_to(self.out, tkn_iter, "SEMI")
+        self.emit(";\n")
+        return False
+
     def goto_error(self, offset: int, storage: Storage) -> str:
         if offset > 0:
             # What the pop_N_error labels do before falling into 'error'.
@@ -372,6 +391,18 @@ def write_switch_op_call(analysis: Analysis, out: CWriter) -> None:
     out.emit("stack_pointer = result.stack_pointer;\n")
     out.emit("_Py_CODEUNIT *target = result.next_instr;\n")
     out.emit("if (target == NULL) {\n")
+    out.emit("if (stack_pointer == NULL) {\n")
+    out.emit("// The case pushed a frame (SWITCH_OP_PUSH_FRAME).\n")
+    out.emit("frame = tstate->current_frame;\n")
+    out.emit("CALL_STAT_INC(inlined_py_calls);\n")
+    out.emit("JUMP_TO_LABEL(start_frame);\n")
+    out.emit("}\n")
+    out.emit("if (tstate->current_frame != frame) {\n")
+    out.emit("// The case entered a frame (SWITCH_OP_ENTER_FRAME).\n")
+    out.emit("frame = tstate->current_frame;\n")
+    out.emit("next_instr = frame->instr_ptr;\n")
+    out.emit("DISPATCH();\n")
+    out.emit("}\n")
     out.emit("// Point into the instruction, as the generic instruction would.\n")
     out.emit("next_instr = this_instr + 1 + _PyOpcode_Caches[_PySwitchOp_Deopt[switch_case]];\n")
     out.emit("JUMP_TO_LABEL(error);\n")
@@ -407,7 +438,10 @@ def write_switch_op_function(analysis: Analysis, out: CWriter) -> None:
         out.emit("// The instruction is as long as its family's generic instruction.\n")
         out.emit(f"_Py_CODEUNIT *next_instr = this_instr + 1 + INLINE_CACHE_ENTRIES_{inst.family.name};\n")
         out.emit(f"SWITCH_CASE_STATS(SWITCH_CASE_{inst.name});\n")
-        write_instruction_body(inst, out, emitter, end="SWITCH_OP_DISPATCH();")
+        # A case that ends in _PUSH_FRAME has entered the new frame.
+        enters_frame = any(part.name == "_PUSH_FRAME" for part in inst.parts)
+        end = "SWITCH_OP_ENTER_FRAME();" if enters_frame else "SWITCH_OP_DISPATCH();"
+        write_instruction_body(inst, out, emitter, end=end)
         out.start_line()
         out.emit("}\n")
     out.emit("\n")

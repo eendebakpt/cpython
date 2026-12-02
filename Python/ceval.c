@@ -3,6 +3,11 @@
 #include "ceval.h"
 #include "pycore_long.h"
 
+#ifdef HAVE_PTHREAD_NP_H
+#  include <pthread_np.h>         // pthread_attr_get_np()
+#endif
+
+
 int
 Py_GetRecursionLimit(void)
 {
@@ -65,64 +70,6 @@ _Py_ReachedRecursionLimitWithMargin(PyThreadState *tstate, int margin_count)
 #  define Py_C_STACK_SIZE 4000000
 #endif
 
-#if defined(__EMSCRIPTEN__)
-
-// Temporary workaround to make `pthread_getattr_np` work on Emscripten.
-// Emscripten 4.0.6 will contain a fix:
-// https://github.com/emscripten-core/emscripten/pull/23887
-
-#include "emscripten/stack.h"
-
-#define pthread_attr_t workaround_pthread_attr_t
-#define pthread_getattr_np workaround_pthread_getattr_np
-#define pthread_attr_getguardsize workaround_pthread_attr_getguardsize
-#define pthread_attr_getstack workaround_pthread_attr_getstack
-#define pthread_attr_destroy workaround_pthread_attr_destroy
-
-typedef struct {
-    void *_a_stackaddr;
-    size_t _a_stacksize, _a_guardsize;
-} pthread_attr_t;
-
-extern __attribute__((__visibility__("hidden"))) unsigned __default_guardsize;
-
-// Modified version of pthread_getattr_np from the upstream PR.
-
-int pthread_getattr_np(pthread_t thread, pthread_attr_t *attr) {
-  attr->_a_stackaddr = (void*)emscripten_stack_get_base();
-  attr->_a_stacksize = emscripten_stack_get_base() - emscripten_stack_get_end();
-  attr->_a_guardsize = __default_guardsize;
-  return 0;
-}
-
-// These three functions copied without any changes from Emscripten libc.
-
-int pthread_attr_getguardsize(const pthread_attr_t *restrict a, size_t *restrict size)
-{
-	*size = a->_a_guardsize;
-	return 0;
-}
-
-int pthread_attr_getstack(const pthread_attr_t *restrict a, void **restrict addr, size_t *restrict size)
-{
-/// XXX musl is not standard-conforming? It should not report EINVAL if _a_stackaddr is zero, and it should
-///     report EINVAL if a is null: http://pubs.opengroup.org/onlinepubs/009695399/functions/pthread_attr_getstack.html
-	if (!a) return EINVAL;
-//	if (!a->_a_stackaddr)
-//		return EINVAL;
-
-	*size = a->_a_stacksize;
-	*addr = (void *)(a->_a_stackaddr - *size);
-	return 0;
-}
-
-int pthread_attr_destroy(pthread_attr_t *a)
-{
-	return 0;
-}
-
-#endif
-
 static void
 hardware_stack_limits(uintptr_t *base, uintptr_t *top, uintptr_t sp)
 {
@@ -147,13 +94,19 @@ hardware_stack_limits(uintptr_t *base, uintptr_t *top, uintptr_t sp)
     // limits compared to the old stack size estimation. musl doesn't give
     // us a way to detect it, so we have to assume any non-glibc,
     // non-Android Linux is musl and mustn't rely on pthread_getattr_np.
-#  if defined(HAVE_PTHREAD_GETATTR_NP) && !defined(_AIX) && \
-        !defined(__NetBSD__) && \
-        (defined(__GLIBC__) || defined(__ANDROID__) || !defined(__linux__))
+#  if (defined(HAVE_PTHREAD_GETATTR_NP) || defined(_Py_HAVE_PTHREAD_ATTR_GET_NP)) \
+        && !defined(_AIX) && !defined(__NetBSD__) \
+        && (defined(__GLIBC__) || defined(__ANDROID__) || !defined(__linux__))
     size_t stack_size, guard_size;
     void *stack_addr;
     pthread_attr_t attr;
-    int err = pthread_getattr_np(pthread_self(), &attr);
+
+    int err = pthread_attr_init(&attr);
+#ifdef _Py_HAVE_PTHREAD_ATTR_GET_NP
+    err |= pthread_attr_get_np(pthread_self(), &attr);
+#else
+    err |= pthread_getattr_np(pthread_self(), &attr);
+#endif
     if (err == 0) {
         err = pthread_attr_getguardsize(&attr, &guard_size);
         err |= pthread_attr_getstack(&attr, &stack_addr, &stack_size);
@@ -165,6 +118,7 @@ hardware_stack_limits(uintptr_t *base, uintptr_t *top, uintptr_t sp)
         return;
     }
 #  endif
+
     // Add some space for caller function then round to minimum page size
     // This is a guess at the top of the stack, but should be a reasonably
     // good guess if called from _PyThreadState_Attach when creating a thread.
@@ -1112,8 +1066,18 @@ stop_tracing_and_jit(PyThreadState *tstate, _PyInterpreterFrame *frame)
 /* This setting is reversed below following _PyEval_EvalFrameDefault */
 #endif
 
-/* The cases of SWITCH_OP live outside the interpreter loop. */
+/* The cases of SWITCH_OP live outside the interpreter loop. A case cannot
+ * tell whether the JIT is tracing, so there an awaited call never starts a
+ * lazy coroutine (see MAYBE_START_LAZY_CORO). */
+#if _Py_TIER2
+#  pragma push_macro("LAZY_CORO_ALLOWED")
+#  undef LAZY_CORO_ALLOWED
+#  define LAZY_CORO_ALLOWED() 0
+#endif
 #include "generated_switch_op.c.h"
+#if _Py_TIER2
+#  pragma pop_macro("LAZY_CORO_ALLOWED")
+#endif
 
 #if _Py_TAIL_CALL_INTERP
 #include "opcode_targets.h"
@@ -1210,8 +1174,16 @@ dtrace_function_entry(_PyInterpreterFrame *frame)
     int lineno;
 
     PyCodeObject *code = _PyFrame_GetCode(frame);
+    PyObject *exc = PyErr_GetRaisedException();
     filename = PyUnicode_AsUTF8(code->co_filename);
     funcname = PyUnicode_AsUTF8(code->co_name);
+    PyErr_SetRaisedException(exc);
+    if (filename == NULL) {
+        filename = "<unknown>";
+    }
+    if (funcname == NULL) {
+        funcname = "<unknown>";
+    }
     lineno = PyUnstable_InterpreterFrame_GetLine(frame);
 
     PyDTrace_FUNCTION_ENTRY(filename, funcname, lineno);
@@ -1225,15 +1197,29 @@ dtrace_function_return(_PyInterpreterFrame *frame)
     int lineno;
 
     PyCodeObject *code = _PyFrame_GetCode(frame);
+    PyObject *exc = PyErr_GetRaisedException();
     filename = PyUnicode_AsUTF8(code->co_filename);
     funcname = PyUnicode_AsUTF8(code->co_name);
+    PyErr_SetRaisedException(exc);
+    if (filename == NULL) {
+        filename = "<unknown>";
+    }
+    if (funcname == NULL) {
+        funcname = "<unknown>";
+    }
     lineno = PyUnstable_InterpreterFrame_GetLine(frame);
 
     PyDTrace_FUNCTION_RETURN(filename, funcname, lineno);
 }
 #endif
 
-PyObject* _Py_HOT_FUNCTION DONT_SLP_VECTORIZE
+/*
+ * _PyEval_EvalFrameDefault must remain a separate frame in the C call stack:
+ * stack unwinders, profilers and other tools that walk the stack use it to
+ * find the interpreter loop. With the tail-calling interpreter it is small
+ * enough to be inlined into its callers, e.g. by Clang with PGO.
+ */
+Py_NO_INLINE PyObject* _Py_HOT_FUNCTION DONT_SLP_VECTORIZE
 _PyEval_EvalFrameDefault(PyThreadState *tstate, _PyInterpreterFrame *frame, int throwflag)
 {
     _Py_EnsureTstateNotNULL(tstate);
@@ -1710,7 +1696,7 @@ suggest_missing_self(PyFunctionObject *func, PyCodeObject *co,
 static int
 positional_only_passed_as_keyword(PyThreadState *tstate, PyCodeObject *co,
                                   Py_ssize_t kwcount, PyObject* kwnames,
-                                  PyObject *qualname)
+                                  PyFunctionObject *func)
 {
     int posonly_conflicts = 0;
     PyObject* posonly_names = PyList_New(0);
@@ -1757,7 +1743,8 @@ positional_only_passed_as_keyword(PyThreadState *tstate, PyCodeObject *co,
         _PyErr_Format(tstate, PyExc_TypeError,
                       "%U() got some positional-only arguments passed"
                       " as keyword arguments: '%U'",
-                      qualname, error_names);
+                      FT_ATOMIC_LOAD_PTR_ACQUIRE(func->func_qualname),
+                      error_names);
         Py_DECREF(error_names);
         goto fail;
     }
@@ -1853,8 +1840,8 @@ initialize_locals(PyThreadState *tstate, PyFunctionObject *func,
 
             if (keyword == NULL || !PyUnicode_Check(keyword)) {
                 _PyErr_Format(tstate, PyExc_TypeError,
-                            "%U() keywords must be strings",
-                          func->func_qualname);
+                              "%U() keywords must be strings",
+                              FT_ATOMIC_LOAD_PTR_ACQUIRE(func->func_qualname));
                 goto kw_fail;
             }
 
@@ -1886,7 +1873,7 @@ initialize_locals(PyThreadState *tstate, PyFunctionObject *func,
                 if (co->co_posonlyargcount
                     && positional_only_passed_as_keyword(tstate, co,
                                                         kwcount, kwnames,
-                                                        func->func_qualname))
+                                                        func))
                 {
                     goto kw_fail;
                 }
@@ -1907,15 +1894,16 @@ initialize_locals(PyThreadState *tstate, PyFunctionObject *func,
                     }
                 }
 
+                PyObject *qualname = FT_ATOMIC_LOAD_PTR_ACQUIRE(func->func_qualname);
                 if (suggestion_keyword) {
                     _PyErr_Format(tstate, PyExc_TypeError,
                                 "%U() got an unexpected keyword argument '%S'. Did you mean '%S'?",
-                                func->func_qualname, keyword, suggestion_keyword);
+                                qualname, keyword, suggestion_keyword);
                     Py_DECREF(suggestion_keyword);
                 } else {
                     _PyErr_Format(tstate, PyExc_TypeError,
                                 "%U() got an unexpected keyword argument '%S'",
-                                func->func_qualname, keyword);
+                                qualname, keyword);
                 }
 
                 goto kw_fail;
@@ -1936,8 +1924,9 @@ initialize_locals(PyThreadState *tstate, PyFunctionObject *func,
         kw_found:
             if (PyStackRef_AsPyObjectBorrow(localsplus[j]) != NULL) {
                 _PyErr_Format(tstate, PyExc_TypeError,
-                            "%U() got multiple values for argument '%S'",
-                          func->func_qualname, keyword);
+                              "%U() got multiple values for argument '%S'",
+                              FT_ATOMIC_LOAD_PTR_ACQUIRE(func->func_qualname),
+                              keyword);
                 goto kw_fail;
             }
             localsplus[j] = value_stackref;
@@ -1948,7 +1937,8 @@ initialize_locals(PyThreadState *tstate, PyFunctionObject *func,
     if ((argcount > co->co_argcount) && !(co->co_flags & CO_VARARGS)) {
         int missing_self_hint = suggest_missing_self(func, co, first_argument, argcount);
         too_many_positional(tstate, co, argcount, func->func_defaults, localsplus,
-                            func->func_qualname, missing_self_hint);
+                            FT_ATOMIC_LOAD_PTR_ACQUIRE(func->func_qualname),
+                            missing_self_hint);
         goto fail_post_args;
     }
 
@@ -1964,7 +1954,7 @@ initialize_locals(PyThreadState *tstate, PyFunctionObject *func,
         }
         if (missing) {
             missing_arguments(tstate, co, missing, defcount, localsplus,
-                              func->func_qualname);
+                              FT_ATOMIC_LOAD_PTR_ACQUIRE(func->func_qualname));
             goto fail_post_args;
         }
         if (n > m)
@@ -2003,7 +1993,7 @@ initialize_locals(PyThreadState *tstate, PyFunctionObject *func,
         }
         if (missing) {
             missing_arguments(tstate, co, missing, -1, localsplus,
-                              func->func_qualname);
+                              FT_ATOMIC_LOAD_PTR_ACQUIRE(func->func_qualname));
             goto fail_post_args;
         }
     }
@@ -2028,10 +2018,9 @@ fail_post_args:
     return -1;
 }
 
-static void
-clear_thread_frame(PyThreadState *tstate, _PyInterpreterFrame * frame)
+static inline void
+clear_and_pop_thread_frame(PyThreadState *tstate, _PyInterpreterFrame *frame)
 {
-    assert(frame->owner == FRAME_OWNED_BY_THREAD);
     // Make sure that this is, indeed, the top frame. We can't check this in
     // _PyThreadState_PopFrame, since f_code is already cleared at that point:
     assert((PyObject **)frame + _PyFrame_GetCode(frame)->co_framesize ==
@@ -2040,6 +2029,31 @@ clear_thread_frame(PyThreadState *tstate, _PyInterpreterFrame * frame)
     _PyFrame_ClearExceptCode(frame);
     PyStackRef_CLEAR(frame->f_executable);
     _PyThreadState_PopFrame(tstate, frame);
+}
+
+static Py_NO_INLINE void
+clear_lazy_coro_frame(PyThreadState *tstate, _PyInterpreterFrame *frame)
+{
+    _PyErr_StackItem *exc_info = tstate->exc_info;
+    tstate->exc_info = exc_info->previous_item;
+    PyObject *exc_value = exc_info->exc_value;
+    _PyThreadState_PopFrame(tstate, (_PyInterpreterFrame *)exc_info);
+    frame->owner = FRAME_OWNED_BY_THREAD;
+    _PyInterpreterFrame *caller = frame->previous;
+    assert(PyStackRef_IsNull(caller->stackpointer[-1]));
+    caller->stackpointer[-1] = LAZY_CORO_RETURNED;
+    // Like clear_gen_frame(): a frame object that outlives the
+    // coroutine must not keep the caller's frame alive via f_back.
+    frame->previous = NULL;
+    clear_and_pop_thread_frame(tstate, frame);
+    Py_XDECREF(exc_value);
+}
+
+static void
+clear_thread_frame(PyThreadState *tstate, _PyInterpreterFrame * frame)
+{
+    assert(frame->owner == FRAME_OWNED_BY_THREAD);
+    clear_and_pop_thread_frame(tstate, frame);
 }
 
 static void
@@ -2070,6 +2084,9 @@ _PyEval_FrameClearAndPop(PyThreadState *tstate, _PyInterpreterFrame * frame)
 
     if (frame->owner == FRAME_OWNED_BY_THREAD) {
         clear_thread_frame(tstate, frame);
+    }
+    else if (frame->owner == FRAME_OWNED_BY_LAZY_CORO) {
+        clear_lazy_coro_frame(tstate, frame);
     }
     else {
         clear_gen_frame(tstate, frame);
@@ -2207,14 +2224,8 @@ _PyEval_Vector(PyThreadState *tstate, PyFunctionObject *func,
     /* _PyEvalFramePushAndInit consumes the references
      * to func, locals and all its arguments */
     Py_XINCREF(locals);
-    for (size_t i = 0; i < argcount; i++) {
+    for (size_t i = 0; i < total_args; i++) {
         arguments[i] = PyStackRef_FromPyObjectNew(args[i]);
-    }
-    if (kwnames) {
-        Py_ssize_t kwcount = PyTuple_GET_SIZE(kwnames);
-        for (Py_ssize_t i = 0; i < kwcount; i++) {
-            arguments[i+argcount] = PyStackRef_FromPyObjectNew(args[i+argcount]);
-        }
     }
     _PyInterpreterFrame *frame = _PyEvalFramePushAndInit(
         tstate, PyStackRef_FromPyObjectNew(func), locals,
@@ -2959,14 +2970,40 @@ PyEval_MergeCompilerFlags(PyCompilerFlags *cf)
     return result;
 }
 
+static const char *
+functionobject_get_name(PyFunctionObject *f)
+{
+#ifdef Py_GIL_DISABLED
+    for (;;) {
+        PyObject *name = Py_NewRef(FT_ATOMIC_LOAD_PTR_ACQUIRE(f->func_name));
+        // UTF-8 conversion may detach while acquiring the string's lock.
+        // This could result in func_name being freed if func_name was
+        // recently replaced using _PyObject_XSetRefDelayed().  The returned
+        // char* is only valid until the next quiescent point.
+        const char *result = PyUnicode_AsUTF8(name);
+        if (result == NULL) {
+            Py_DECREF(name);
+            return NULL;
+        }
+        int unchanged = name == FT_ATOMIC_LOAD_PTR_ACQUIRE(f->func_name);
+        Py_DECREF(name);
+        if (unchanged) {
+            return result;
+        }
+    }
+#else
+    return PyUnicode_AsUTF8(f->func_name);
+#endif
+}
 
 const char *
 PyEval_GetFuncName(PyObject *func)
 {
     if (PyMethod_Check(func))
         return PyEval_GetFuncName(PyMethod_GET_FUNCTION(func));
-    else if (PyFunction_Check(func))
-        return PyUnicode_AsUTF8(((PyFunctionObject*)func)->func_name);
+    else if (PyFunction_Check(func)) {
+        return functionobject_get_name((PyFunctionObject *)func);
+    }
     else if (PyCFunction_Check(func))
         return ((PyCFunctionObject*)func)->m_ml->ml_name;
     else
@@ -3687,6 +3724,92 @@ _PyEval_LoadGlobalStackRef(PyObject *globals, PyObject *builtins, PyObject *name
         PyStackRef_CLOSE(writeto[0]);
         *writeto = l_v == NULL ? PyStackRef_NULL : PyStackRef_FromPyObjectSteal(l_v);
     }
+}
+
+/* Suspend the lazy coroutine running in frame, leaving the frame and its
+ * exception state on the data stack for the caller's GET_AWAITABLE. */
+_PyInterpreterFrame *
+_PyEval_SuspendLazyCoro(PyThreadState *tstate, _PyInterpreterFrame *frame)
+{
+    assert(frame->owner == FRAME_OWNED_BY_LAZY_CORO);
+    _PyErr_StackItem *exc_info = tstate->exc_info;
+    tstate->exc_info = exc_info->previous_item;
+    exc_info->previous_item = NULL;
+    _Py_LeaveRecursiveCallPy(tstate);
+    _PyInterpreterFrame *caller = frame->previous;
+    _PyThreadState_UpdateLastProfiledFrame(tstate, frame, caller);
+    tstate->current_frame = caller;
+    frame->previous = NULL;
+    ((_PyThreadStateImpl *)tstate)->generator_return_kind = GENERATOR_YIELD;
+    assert(caller->return_offset == 0);
+    assert(PyStackRef_IsNull(caller->stackpointer[-1]));
+    caller->stackpointer[-1] = PyStackRef_Wrap(frame);
+    return caller;
+}
+
+PyGenObject *
+_PyEval_MaterializeLazyCoro(PyThreadState *tstate, _PyInterpreterFrame *frame)
+{
+    assert(frame->owner == FRAME_OWNED_BY_LAZY_CORO);
+    assert(frame->previous == NULL);
+    const int item_slots = sizeof(_PyErr_StackItem) / sizeof(PyObject *);
+    _PyErr_StackItem *exc_info =
+        (_PyErr_StackItem *)(tstate->datastack_top - item_slots);
+    assert(exc_info->previous_item == NULL);
+    // Right after the frame, unless it starts a new data stack chunk.
+    assert((PyObject **)frame + _PyFrame_GetCode(frame)->co_framesize ==
+           (PyObject **)exc_info ||
+           (PyObject **)exc_info == &tstate->datastack_chunk->data[0]);
+    PyGenObject *gen = (PyGenObject *)_PyCoro_MaterializeLazy(frame);
+    if (gen == NULL) {
+        return NULL;
+    }
+    gen->gi_exc_state.exc_value = exc_info->exc_value;
+    _PyThreadState_PopFrame(tstate, (_PyInterpreterFrame *)exc_info);
+    _PyInterpreterFrame *gen_frame = &gen->gi_iframe;
+    _PyFrame_Copy(frame, gen_frame);
+    gen_frame->owner = FRAME_OWNED_BY_GENERATOR;
+    PyFrameObject *f = gen_frame->frame_obj;
+    if (f != NULL) {
+        Py_BEGIN_CRITICAL_SECTION(f);
+        f->f_frame = gen_frame;
+        Py_END_CRITICAL_SECTION();
+    }
+    // Publish the frame only once the frame object points to it, as the
+    // critical section may let the GC run.
+    FT_ATOMIC_STORE_INT8_RELEASE(gen->gi_frame_state, FRAME_SUSPENDED_YIELD_FROM);
+    _PyThreadState_PopFrame(tstate, frame);
+    return gen;
+}
+
+/* Resume the frame of a lazy coroutine that could not be materialized, raising
+ * the current exception at its suspension point, so its handlers run. */
+_PyInterpreterFrame *
+_PyEval_ThrowIntoLazyCoro(PyThreadState *tstate, _PyInterpreterFrame *frame,
+                          _PyStackRef value)
+{
+    assert(frame->owner == FRAME_OWNED_BY_LAZY_CORO);
+    assert(_PyErr_Occurred(tstate));
+    const int item_slots = sizeof(_PyErr_StackItem) / sizeof(PyObject *);
+    _PyErr_StackItem *exc_info =
+        (_PyErr_StackItem *)(tstate->datastack_top - item_slots);
+    exc_info->previous_item = tstate->exc_info;
+    tstate->exc_info = exc_info;
+    _PyInterpreterFrame *caller = tstate->current_frame;
+    assert(caller->return_offset == 0);
+    // The value moves to the body, leaving the caller as while the body runs.
+    assert(PyStackRef_IsNull(caller->stackpointer[-1]));
+    caller->stackpointer--;
+    assert(PyStackRef_IsNull(caller->stackpointer[-1]));
+    frame->previous = caller;
+    tstate->current_frame = frame;
+    int too_deep = _Py_EnterRecursivePy(tstate);
+    assert(!too_deep);
+    (void)too_deep;
+    // Stands in for the value sent on resumption, like gen_send_ex2().
+    _PyFrame_StackPush(frame, value);
+    monitor_throw(tstate, frame, frame->instr_ptr);
+    return frame;
 }
 
 PyObject *

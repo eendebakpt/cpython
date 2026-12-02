@@ -229,7 +229,7 @@ lltrace_instruction(_PyInterpreterFrame *frame,
                     int oparg)
 {
     int offset = 0;
-    if (frame->owner < FRAME_OWNED_BY_INTERPRETER) {
+    if (frame->owner != FRAME_OWNED_BY_INTERPRETER) {
         dump_stack(frame, stack_pointer);
         offset = (int)(next_instr - _PyFrame_GetBytecode(frame));
     }
@@ -257,9 +257,9 @@ lltrace_resume_frame(_PyInterpreterFrame *frame)
     }
     PyFunctionObject *f = (PyFunctionObject *)fobj;
     PyObject *exc = PyErr_GetRaisedException();
-    PyObject *name = f->func_qualname;
+    PyObject *name = Py_XNewRef(FT_ATOMIC_LOAD_PTR_ACQUIRE(f->func_qualname));
     if (name == NULL) {
-        name = f->func_name;
+        name = Py_XNewRef(FT_ATOMIC_LOAD_PTR_ACQUIRE(f->func_name));
     }
     printf("\nResuming frame");
     if (name) {
@@ -267,12 +267,15 @@ lltrace_resume_frame(_PyInterpreterFrame *frame)
         if (PyObject_Print(name, stdout, 0) < 0) {
             PyErr_Clear();
         }
+        Py_DECREF(name);
     }
-    if (f->func_module) {
+    PyObject *module = Py_XNewRef(FT_ATOMIC_LOAD_PTR_ACQUIRE(f->func_module));
+    if (module) {
         printf(" in module ");
-        if (PyObject_Print(f->func_module, stdout, 0) < 0) {
+        if (PyObject_Print(module, stdout, 0) < 0) {
             PyErr_Clear();
         }
+        Py_DECREF(module);
     }
     printf("\n");
     fflush(stdout);
@@ -285,7 +288,7 @@ maybe_lltrace_resume_frame(_PyInterpreterFrame *frame, PyObject *globals)
     if (globals == NULL) {
         return 0;
     }
-    if (frame->owner >= FRAME_OWNED_BY_INTERPRETER) {
+    if (frame->owner == FRAME_OWNED_BY_INTERPRETER) {
         return 0;
     }
     int r = PyDict_Contains(globals, &_Py_ID(__lltrace__));
@@ -301,6 +304,8 @@ maybe_lltrace_resume_frame(_PyInterpreterFrame *frame, PyObject *globals)
             lltrace = *python_lltrace - '0';  // TODO: Parse an int and all that
         }
     }
+    // 5 is the highest level; it must fit in frame->lltrace
+    lltrace = Py_MIN(lltrace, 5);
     if (lltrace >= 5) {
         lltrace_resume_frame(frame);
     }

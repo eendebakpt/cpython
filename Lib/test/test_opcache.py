@@ -2,6 +2,7 @@ import collections
 import copy
 import pickle
 import dis
+import sys
 import threading
 import types
 import unittest
@@ -557,6 +558,101 @@ class TestCallCache(TestBase):
         # args
         MyClass.__init__.__code__ = count_args.__code__
         instantiate()
+
+    @requires_jit_disabled
+    @requires_specialization
+    def test_awaited_calls(self):
+        async def exact(x):
+            return sys._getframe().f_generator is None
+
+        async def general(x, y=None):
+            return sys._getframe().f_generator is None
+
+        class C:
+            async def exact(self, x):
+                return sys._getframe().f_generator is None
+
+            async def general(self, x, y=None):
+                return sys._getframe().f_generator is None
+
+        c = C()
+        bound_exact = c.exact
+        bound_general = c.general
+
+        async def outer():
+            return [
+                await exact(1),
+                await general(1),
+                await bound_exact(1),
+                await bound_general(1),
+                await exact(x=1),
+                await bound_exact(x=1),
+            ]
+
+        def run():
+            coro = outer()
+            try:
+                coro.send(None)
+            except StopIteration as exc:
+                return exc.value
+            self.fail("outer() suspended")
+
+        for _ in range(_testinternalcapi.SPECIALIZATION_THRESHOLD):
+            # All coroutines run without a coroutine object.
+            self.assertEqual(run(), [True] * 6)
+        for opname in ("CALL_PY_EXACT_ARGS_AWAITED",
+                       "CALL_PY_GENERAL_AWAITED",
+                       "CALL_BOUND_METHOD_EXACT_ARGS_AWAITED",
+                       "CALL_BOUND_METHOD_GENERAL_AWAITED",
+                       "CALL_KW_PY_AWAITED",
+                       "CALL_KW_BOUND_METHOD_AWAITED"):
+            self.assert_specialized(outer, opname)
+        self.assert_no_opcode(outer, "CALL_PY_EXACT_ARGS")
+        self.assertEqual(run(), [True] * 6)
+
+    @requires_jit_disabled
+    @requires_specialization
+    def test_awaited_non_coroutine_calls(self):
+        # Awaited calls of anything but a coroutine function get the same
+        # specializations as other calls.
+        class Ready:
+            def __init__(self, value):
+                self.value = value
+
+            def __await__(self):
+                return self.value
+                yield
+
+        ready = Ready(1)
+
+        def make_ready():
+            return ready
+
+        get_ready = [ready].__getitem__
+
+        async def outer():
+            return [
+                await Ready(1),
+                await make_ready(),
+                await get_ready(0),
+            ]
+
+        def run():
+            coro = outer()
+            try:
+                coro.send(None)
+            except StopIteration as exc:
+                return exc.value
+            self.fail("outer() suspended")
+
+        for _ in range(_testinternalcapi.SPECIALIZATION_THRESHOLD):
+            self.assertEqual(run(), [1, 1, 1])
+        for opname in ("CALL_ALLOC_AND_ENTER_INIT",
+                       "CALL_PY_EXACT_ARGS",
+                       "CALL_BUILTIN_O"):
+            self.assert_specialized(outer, opname)
+        self.assert_no_opcode(outer, "CALL_PY_EXACT_ARGS_AWAITED")
+        self.assertEqual(run(), [1, 1, 1])
 
     @requires_jit_disabled
     @requires_specialization
@@ -1640,8 +1736,15 @@ class TestSpecializer(TestBase):
                 except StopIteration:
                     break
 
+        class Suspend:
+            def __await__(self):
+                yield
+
         class CM:
             async def __aenter__(self):
+                # Without suspending, it would run lazily and the SEND
+                # after it would be skipped.
+                await Suspend()
                 return self
 
             async def __aexit__(self, *exc):
@@ -2133,6 +2236,56 @@ class TestSpecializer(TestBase):
 
     @cpython_only
     @requires_specialization
+    def test_for_iter_map(self):
+        def double(x):
+            return 2 * x
+
+        def for_iter_map(func, seq):
+            res = []
+            for i in map(func, seq):
+                res.append(i)
+            return res
+
+        seq = list(range(100))
+        self.assertEqual(for_iter_map(double, seq), [2 * i for i in seq])
+        self.assert_specialized(for_iter_map, "FOR_ITER_MAP")
+        self.assert_no_opcode(for_iter_map, "FOR_ITER")
+
+        # StopIteration raised by the function ends the loop
+        def stop_at_5(x):
+            if x == 5:
+                raise StopIteration
+            return x
+        self.assertEqual(for_iter_map(stop_at_5, seq), [0, 1, 2, 3, 4])
+
+        # Other exceptions propagate
+        def fail_at_5(x):
+            if x == 5:
+                raise ValueError(x)
+            return x
+        with self.assertRaises(ValueError):
+            for_iter_map(fail_at_5, seq)
+        self.assert_specialized(for_iter_map, "FOR_ITER_MAP")
+
+        # The instruction falls back for anything but a Python function
+        self.assertEqual(for_iter_map(abs, seq), seq)
+        self.assertEqual(for_iter_map(double, seq), [2 * i for i in seq])
+
+        # map() with a C function or several iterables is not specialized
+        def for_iter_map_c():
+            for i in map(abs, seq):
+                pass
+        for_iter_map_c()
+        self.assert_no_opcode(for_iter_map_c, "FOR_ITER_MAP")
+
+        def for_iter_map_two():
+            for i in map(max, seq, seq):
+                pass
+        for_iter_map_two()
+        self.assert_no_opcode(for_iter_map_two, "FOR_ITER_MAP")
+
+    @cpython_only
+    @requires_specialization
     def test_get_iter(self):
         L = list(range(10))
         def get_iter_list():
@@ -2181,6 +2334,39 @@ class TestSpecializer(TestBase):
         self.assert_specialized(my_list_append, "CALL_METHOD_DESCRIPTOR_O")
         self.assert_no_opcode(my_list_append, "CALL_LIST_APPEND")
         self.assert_no_opcode(my_list_append, "CALL")
+
+    @cpython_only
+    @requires_specialization
+    def test_call_list_append_memory_error(self):
+        # gh-151818: if CALL_LIST_APPEND fails to resize the list,
+        # the argument must be released exactly once.
+        _testcapi = import_module("_testcapi")
+
+        class Holder:
+            pass
+
+        def list_append(l, holder):
+            # holder.item is pushed as a new reference, which
+            # CALL_LIST_APPEND steals.
+            l.append(holder.item)
+
+        holder = Holder()
+        holder.item = item = object()
+        for _ in range(_testinternalcapi.SPECIALIZATION_THRESHOLD):
+            list_append([], holder)
+        self.assert_specialized(list_append, "CALL_LIST_APPEND")
+
+        refcount = sys.getrefcount(item)
+        # An empty list has no spare capacity, so append() must resize it.
+        lst = []
+        with self.assertRaises(MemoryError):
+            _testcapi.set_nomemory(0)
+            try:
+                list_append(lst, holder)
+            finally:
+                _testcapi.remove_mem_hooks()
+        self.assertEqual(lst, [])
+        self.assertEqual(sys.getrefcount(item), refcount)
 
     @cpython_only
     @requires_specialization
@@ -2302,6 +2488,35 @@ class TestSpecializer(TestBase):
             self.assert_no_opcode(load_module_attr_missing, "LOAD_ATTR_MODULE")
         finally:
             sys.modules.pop("test_module_with_getattr", None)
+
+    @cpython_only
+    @requires_specialization
+    def test_load_attr_module_subclass_with_data_descriptor(self):
+        # gh-156399: a types.ModuleType subclass inherits
+        # PyModule_Type.tp_getattro, so guarding specialization on tp_getattro
+        # alone let subclasses take LOAD_ATTR_MODULE. That reads the module
+        # dict directly, silently bypassing a data descriptor defined on the
+        # subclass once the instruction had specialized.
+        class Descriptor:
+            def __get__(self, instance, owner=None):
+                return "from descriptor"
+
+            def __set__(self, instance, value):
+                instance.__dict__["attr"] = value
+
+        class Module(types.ModuleType):
+            attr = Descriptor()
+
+        module = Module("test_module_subclass")
+        module.__dict__["attr"] = "from dict"
+
+        def load_module_attr():
+            return module.attr
+
+        for _ in range(_testinternalcapi.SPECIALIZATION_THRESHOLD):
+            self.assertEqual(load_module_attr(), "from descriptor")
+
+        self.assert_no_opcode(load_module_attr, "LOAD_ATTR_MODULE")
 
     @cpython_only
     @requires_specialization

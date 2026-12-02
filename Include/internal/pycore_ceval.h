@@ -267,6 +267,13 @@ extern int _PyEval_EnsureBuiltinsWithModule(
     PyObject **p_builtins);
 
 PyAPI_FUNC(PyObject *)_Py_MakeCoro(PyFunctionObject *func);
+PyAPI_FUNC(PyObject *) _PyCoro_MaterializeLazy(_PyInterpreterFrame *frame);
+PyAPI_FUNC(_PyInterpreterFrame *) _PyEval_SuspendLazyCoro(
+    PyThreadState *tstate, _PyInterpreterFrame *frame);
+PyAPI_FUNC(PyGenObject *) _PyEval_MaterializeLazyCoro(PyThreadState *tstate,
+                                                      _PyInterpreterFrame *frame);
+PyAPI_FUNC(_PyInterpreterFrame *) _PyEval_ThrowIntoLazyCoro(
+    PyThreadState *tstate, _PyInterpreterFrame *frame, _PyStackRef value);
 
 /* Handle signals, pending calls, GIL drop request
    and asynchronous exception */
@@ -350,9 +357,10 @@ _PyEval_SpecialMethodCanSuggest(PyObject *self, int oparg);
 #define _PY_EVAL_PLEASE_STOP_BIT (1U << 5)
 #define _PY_EVAL_EXPLICIT_MERGE_BIT (1U << 6)
 #define _PY_EVAL_JIT_INVALIDATE_COLD_BIT (1U << 7)
+#define _PY_EVAL_PROCESS_DELAYED_BIT (1U << 8)
 
 /* Reserve a few bits for future use */
-#define _PY_EVAL_EVENTS_BITS 8
+#define _PY_EVAL_EVENTS_BITS 9
 #define _PY_EVAL_EVENTS_MASK ((1 << _PY_EVAL_EVENTS_BITS)-1)
 
 static inline void
@@ -486,6 +494,14 @@ _Py_LoadAttr_StackRefSteal(
 // it as an out parameter. This helps MSVC's escape analysis when used with
 // tail calling.
 PyAPI_FUNC(PyObject*) _PyMapping_GetOptionalItem2(PyObject* obj, PyObject* key, int* err);
+
+/* Layout of the builtin map object, used by FOR_ITER_MAP */
+typedef struct {
+    PyObject_HEAD
+    PyObject *iters;
+    PyObject *func;
+    int strict;
+} _PyMapObject;
 
 #ifdef __cplusplus
 }
