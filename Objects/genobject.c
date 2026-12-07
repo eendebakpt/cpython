@@ -213,8 +213,7 @@ gen_dealloc(PyObject *self)
 
     FT_CLEAR_WEAKREFS(self, gen->gi_weakreflist);
 
-    /* gen_finalize() does nothing for a generator that has finished. */
-    if (!FRAME_STATE_FINISHED(gen->gi_frame_state)) {
+    if (!_PyGen_FinalizerIsNoop(self)) {
         _PyObject_GC_TRACK(self);
 
         if (PyObject_CallFinalizerFromDealloc(self))
