@@ -155,7 +155,8 @@ _PyFunction_FromConstructor(PyFrameConstructor *constr)
 }
 
 PyObject *
-PyFunction_NewWithQualName(PyObject *code, PyObject *globals, PyObject *qualname)
+_PyFunction_NewWithBuiltins(PyObject *code, PyObject *globals,
+                            PyObject *qualname, PyObject *builtins)
 {
     assert(globals != NULL);
     assert(PyAnyDict_Check(globals));
@@ -188,15 +189,18 @@ PyFunction_NewWithQualName(PyObject *code, PyObject *globals, PyObject *qualname
     }
     Py_INCREF(doc);
 
-    // __module__: Use globals['__name__'] if it exists, or NULL.
-    PyObject *module;
-    PyObject *builtins = NULL;
-    if (PyDict_GetItemRef(globals, &_Py_ID(__name__), &module) < 0) {
-        goto error;
-    }
-
-    builtins = _PyDict_LoadBuiltinsFromGlobals(globals);
+    PyObject *module = NULL;
     if (builtins == NULL) {
+        builtins = _PyDict_LoadBuiltinsFromGlobals(globals);
+        if (builtins == NULL) {
+            goto error;
+        }
+    }
+    else {
+        _Py_INCREF_BUILTINS(builtins);
+    }
+    // __module__: Use globals['__name__'] if it exists, or NULL.
+    if (PyDict_GetItemRef(globals, &_Py_ID(__name__), &module) < 0) {
         goto error;
     }
 
@@ -371,6 +375,12 @@ uint32_t
 _PyFunction_GetVersionForCurrentState(PyFunctionObject *func)
 {
     return func->func_version;
+}
+
+PyObject *
+PyFunction_NewWithQualName(PyObject *code, PyObject *globals, PyObject *qualname)
+{
+    return _PyFunction_NewWithBuiltins(code, globals, qualname, NULL);
 }
 
 PyObject *

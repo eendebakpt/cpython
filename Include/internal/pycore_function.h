@@ -21,6 +21,12 @@ PyAPI_FUNC(PyObject *) _PyFunction_Vectorcall(
 
 extern PyFunctionObject* _PyFunction_FromConstructor(PyFrameConstructor *constr);
 
+// Like PyFunction_NewWithQualName(), but use 'builtins' (if not NULL)
+// instead of looking up __builtins__ in 'globals'.
+// Export for '_testinternalcapi' shared extension
+PyAPI_FUNC(PyObject *) _PyFunction_NewWithBuiltins(
+    PyObject *code, PyObject *globals, PyObject *qualname, PyObject *builtins);
+
 static inline int
 _PyFunction_IsVersionValid(uint32_t version)
 {

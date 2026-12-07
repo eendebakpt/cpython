@@ -165,6 +165,16 @@ class FunctionPropertiesTest(FuncAttrsTest):
         self.assertIs(ns['func3'].__globals__['__builtins__'], safe_builtins)
         self.assertNotIn('__builtins__', ns['func4'].__globals__)
 
+        # A nested function has the builtins of the function defining it
+        code = textwrap.dedent("""
+            def outer():
+                def inner(): pass
+                return inner
+        """)
+        ns = {'__builtins__': safe_builtins}
+        exec(code, ns)
+        self.assertIs(ns['outer']().__builtins__, safe_builtins)
+
     def test___closure__(self):
         a = 12
         def f(): print(a)

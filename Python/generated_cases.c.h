@@ -10711,7 +10711,7 @@
                 _PyFrame_SetStackPointer(frame, stack_pointer);
                 _PyFrame_StackPointerValidate(frame);
                 PyFunctionObject *func_obj = (PyFunctionObject *)
-                PyFunction_New(codeobj, GLOBALS());
+                _PyFunction_NewWithBuiltins(codeobj, GLOBALS(), NULL, BUILTINS());
                 _PyFrame_StackPointerInvalidate(frame);
                 if (func_obj == NULL) {
                     JUMP_TO_LABEL(error);

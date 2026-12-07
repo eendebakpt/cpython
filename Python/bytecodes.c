@@ -5787,7 +5787,7 @@ dummy_func(
             PyObject *codeobj = PyStackRef_AsPyObjectBorrow(codeobj_st);
 
             PyFunctionObject *func_obj = (PyFunctionObject *)
-                PyFunction_New(codeobj, GLOBALS());
+                _PyFunction_NewWithBuiltins(codeobj, GLOBALS(), NULL, BUILTINS());
 
             if (func_obj == NULL) {
                 ERROR_NO_POP();
