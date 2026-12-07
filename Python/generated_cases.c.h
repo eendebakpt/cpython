@@ -1849,6 +1849,29 @@
                 #endif  /* ENABLE_SPECIALIZATION */
             }
             /* Skip 2 cache entries */
+            // _MAYBE_MAKE_FUNCTION
+            {
+                if (PyStackRef_TYPE(callable) == &PyCode_Type) {
+                    PyObject *codeobj = PyStackRef_AsPyObjectBorrow(callable);
+                    _PyFrame_SetStackPointer(frame, stack_pointer);
+                    _PyFrame_StackPointerValidate(frame);
+                    PyFunctionObject *func_obj = (PyFunctionObject *)
+                    PyFunction_New(codeobj, GLOBALS());
+                    _PyFrame_StackPointerInvalidate(frame);
+                    if (func_obj == NULL) {
+                        JUMP_TO_LABEL(error);
+                    }
+                    _PyFunction_SetVersion(
+                                       func_obj, ((PyCodeObject *)codeobj)->co_version);
+                    _PyStackRef temp = callable;
+                    callable = PyStackRef_FromPyObjectSteal((PyObject *)func_obj);
+                    stack_pointer[-2 - oparg] = callable;
+                    assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                    _PyFrame_StackPointerValidate(frame);
+                    PyStackRef_CLOSE(temp);
+                    _PyFrame_StackPointerInvalidate(frame);
+                }
+            }
             // _MAYBE_EXPAND_METHOD
             {
                 if (PyStackRef_TYPE(callable) == &PyMethod_Type && PyStackRef_IsNull(self_or_null)) {
@@ -7214,10 +7237,33 @@
             _PyStackRef *args;
             _PyStackRef res;
             /* Skip 3 cache entries */
+            // _MAYBE_MAKE_FUNCTION
+            {
+                callable = stack_pointer[-2 - oparg];
+                if (PyStackRef_TYPE(callable) == &PyCode_Type) {
+                    PyObject *codeobj = PyStackRef_AsPyObjectBorrow(callable);
+                    _PyFrame_SetStackPointer(frame, stack_pointer);
+                    _PyFrame_StackPointerValidate(frame);
+                    PyFunctionObject *func_obj = (PyFunctionObject *)
+                    PyFunction_New(codeobj, GLOBALS());
+                    _PyFrame_StackPointerInvalidate(frame);
+                    if (func_obj == NULL) {
+                        JUMP_TO_LABEL(error);
+                    }
+                    _PyFunction_SetVersion(
+                                       func_obj, ((PyCodeObject *)codeobj)->co_version);
+                    _PyStackRef temp = callable;
+                    callable = PyStackRef_FromPyObjectSteal((PyObject *)func_obj);
+                    stack_pointer[-2 - oparg] = callable;
+                    assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                    _PyFrame_StackPointerValidate(frame);
+                    PyStackRef_CLOSE(temp);
+                    _PyFrame_StackPointerInvalidate(frame);
+                }
+            }
             // _MAYBE_EXPAND_METHOD
             {
                 self_or_null = stack_pointer[-1 - oparg];
-                callable = stack_pointer[-2 - oparg];
                 if (PyStackRef_TYPE(callable) == &PyMethod_Type && PyStackRef_IsNull(self_or_null)) {
                     PyObject *callable_o = PyStackRef_AsPyObjectBorrow(callable);
                     PyObject *self = ((PyMethodObject *)callable_o)->im_self;

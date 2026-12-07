@@ -656,6 +656,40 @@ class TestCallCache(TestBase):
 
     @requires_jit_disabled
     @requires_specialization
+    def test_call_genexpr(self):
+        # A generator expression that needs no closure is called without
+        # making a function for it.
+        def f(seq):
+            gen = (x * 2 for x in seq)
+            return gen, list(gen)
+
+        def check():
+            gen, values = f((1, 2, 3))
+            self.assertEqual(values, [2, 4, 6])
+            self.assertEqual(gen.__name__, "<genexpr>")
+            self.assertEqual(gen.__qualname__,
+                             f"{f.__qualname__}.<locals>.<genexpr>")
+            self.assertEqual(gen.gi_code.co_name, "<genexpr>")
+            with self.assertRaises(TypeError):
+                f(1)
+
+        self.assert_no_opcode(f, "MAKE_FUNCTION")
+        check()  # not specialized
+        for _ in range(_testinternalcapi.SPECIALIZATION_THRESHOLD):
+            check()
+        self.assert_specialized(f, "CALL_GENEXPR")
+        check()
+
+        # With a closure, the function is made.
+        def g(seq, n):
+            return list(x * n for x in seq)
+
+        for _ in range(_testinternalcapi.SPECIALIZATION_THRESHOLD):
+            self.assertEqual(g((1, 2, 3), 2), [2, 4, 6])
+        self.assert_no_opcode(g, "CALL_GENEXPR")
+
+    @requires_jit_disabled
+    @requires_specialization
     def test_push_init_frame_fails(self):
         def instantiate():
             return InitTakesArg()

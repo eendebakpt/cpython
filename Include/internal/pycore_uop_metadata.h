@@ -311,6 +311,7 @@ const uint32_t _PyUop_Flags[MAX_UOP_ID+1] = {
     [_LOAD_ATTR_NONDESCRIPTOR_NO_DICT] = HAS_ARG_FLAG | HAS_ESCAPES_FLAG,
     [_CHECK_ATTR_METHOD_LAZY_DICT] = HAS_EXIT_FLAG,
     [_LOAD_ATTR_METHOD_LAZY_DICT] = HAS_ARG_FLAG,
+    [_MAYBE_MAKE_FUNCTION] = HAS_ARG_FLAG | HAS_ERROR_FLAG | HAS_ERROR_NO_POP_FLAG | HAS_ESCAPES_FLAG,
     [_MAYBE_EXPAND_METHOD] = HAS_ARG_FLAG | HAS_ESCAPES_FLAG,
     [_PY_FRAME_GENERAL] = HAS_ARG_FLAG | HAS_ERROR_FLAG | HAS_ERROR_NO_POP_FLAG | HAS_ESCAPES_FLAG | HAS_SYNC_SP_FLAG,
     [_CHECK_FUNCTION_VERSION] = HAS_ARG_FLAG | HAS_EXIT_FLAG,
@@ -332,6 +333,8 @@ const uint32_t _PyUop_Flags[MAX_UOP_ID+1] = {
     [_INIT_CALL_PY_EXACT_ARGS_4] = HAS_PURE_FLAG,
     [_INIT_CALL_PY_EXACT_ARGS] = HAS_ARG_FLAG | HAS_PURE_FLAG,
     [_PUSH_FRAME] = HAS_SYNC_SP_FLAG | HAS_NEEDS_GUARD_IP_FLAG,
+    [_GUARD_CALLABLE_CODE] = HAS_ARG_FLAG | HAS_DEOPT_FLAG,
+    [_INIT_CALL_GENEXPR] = HAS_ARG_FLAG | HAS_ESCAPES_FLAG,
     [_GUARD_NOS_NULL] = HAS_EXIT_FLAG,
     [_GUARD_THIRD_NULL] = HAS_EXIT_FLAG,
     [_GUARD_CALLABLE_TYPE_1] = HAS_EXIT_FLAG,
@@ -2951,6 +2954,15 @@ const _PyUopCachingInfo _PyUop_Caching[MAX_UOP_ID+1] = {
             { -1, -1, -1 },
         },
     },
+    [_MAYBE_MAKE_FUNCTION] = {
+        .best = { 0, 0, 0, 0 },
+        .entries = {
+            { 0, 0, _MAYBE_MAKE_FUNCTION_r00 },
+            { -1, -1, -1 },
+            { -1, -1, -1 },
+            { -1, -1, -1 },
+        },
+    },
     [_MAYBE_EXPAND_METHOD] = {
         .best = { 0, 0, 0, 0 },
         .entries = {
@@ -3136,6 +3148,24 @@ const _PyUopCachingInfo _PyUop_Caching[MAX_UOP_ID+1] = {
         .entries = {
             { -1, -1, -1 },
             { 0, 0, _PUSH_FRAME_r10 },
+            { -1, -1, -1 },
+            { -1, -1, -1 },
+        },
+    },
+    [_GUARD_CALLABLE_CODE] = {
+        .best = { 0, 0, 0, 0 },
+        .entries = {
+            { 0, 0, _GUARD_CALLABLE_CODE_r00 },
+            { -1, -1, -1 },
+            { -1, -1, -1 },
+            { -1, -1, -1 },
+        },
+    },
+    [_INIT_CALL_GENEXPR] = {
+        .best = { 0, 0, 0, 0 },
+        .entries = {
+            { 1, 0, _INIT_CALL_GENEXPR_r01 },
+            { -1, -1, -1 },
             { -1, -1, -1 },
             { -1, -1, -1 },
         },
@@ -4774,6 +4804,7 @@ const uint16_t _PyUop_Uncached[MAX_UOP_REGS_ID+1] = {
     [_LOAD_ATTR_METHOD_LAZY_DICT_r02] = _LOAD_ATTR_METHOD_LAZY_DICT,
     [_LOAD_ATTR_METHOD_LAZY_DICT_r12] = _LOAD_ATTR_METHOD_LAZY_DICT,
     [_LOAD_ATTR_METHOD_LAZY_DICT_r23] = _LOAD_ATTR_METHOD_LAZY_DICT,
+    [_MAYBE_MAKE_FUNCTION_r00] = _MAYBE_MAKE_FUNCTION,
     [_MAYBE_EXPAND_METHOD_r00] = _MAYBE_EXPAND_METHOD,
     [_PY_FRAME_GENERAL_r01] = _PY_FRAME_GENERAL,
     [_CHECK_FUNCTION_VERSION_r00] = _CHECK_FUNCTION_VERSION,
@@ -4804,6 +4835,8 @@ const uint16_t _PyUop_Uncached[MAX_UOP_REGS_ID+1] = {
     [_INIT_CALL_PY_EXACT_ARGS_4_r01] = _INIT_CALL_PY_EXACT_ARGS_4,
     [_INIT_CALL_PY_EXACT_ARGS_r01] = _INIT_CALL_PY_EXACT_ARGS,
     [_PUSH_FRAME_r10] = _PUSH_FRAME,
+    [_GUARD_CALLABLE_CODE_r00] = _GUARD_CALLABLE_CODE,
+    [_INIT_CALL_GENEXPR_r01] = _INIT_CALL_GENEXPR,
     [_GUARD_NOS_NULL_r02] = _GUARD_NOS_NULL,
     [_GUARD_NOS_NULL_r12] = _GUARD_NOS_NULL,
     [_GUARD_NOS_NULL_r22] = _GUARD_NOS_NULL,
@@ -5592,6 +5625,8 @@ const char *const _PyOpcode_uop_name[MAX_UOP_REGS_ID+1] = {
     [_GUARD_CALLABLE_BUILTIN_FAST_WITH_KEYWORDS_r00] = "_GUARD_CALLABLE_BUILTIN_FAST_WITH_KEYWORDS_r00",
     [_GUARD_CALLABLE_BUILTIN_O] = "_GUARD_CALLABLE_BUILTIN_O",
     [_GUARD_CALLABLE_BUILTIN_O_r00] = "_GUARD_CALLABLE_BUILTIN_O_r00",
+    [_GUARD_CALLABLE_CODE] = "_GUARD_CALLABLE_CODE",
+    [_GUARD_CALLABLE_CODE_r00] = "_GUARD_CALLABLE_CODE_r00",
     [_GUARD_CALLABLE_ISINSTANCE] = "_GUARD_CALLABLE_ISINSTANCE",
     [_GUARD_CALLABLE_ISINSTANCE_r03] = "_GUARD_CALLABLE_ISINSTANCE_r03",
     [_GUARD_CALLABLE_ISINSTANCE_r13] = "_GUARD_CALLABLE_ISINSTANCE_r13",
@@ -5925,6 +5960,8 @@ const char *const _PyOpcode_uop_name[MAX_UOP_REGS_ID+1] = {
     [_IMPORT_NAME_r21] = "_IMPORT_NAME_r21",
     [_INIT_CALL_BOUND_METHOD_EXACT_ARGS] = "_INIT_CALL_BOUND_METHOD_EXACT_ARGS",
     [_INIT_CALL_BOUND_METHOD_EXACT_ARGS_r00] = "_INIT_CALL_BOUND_METHOD_EXACT_ARGS_r00",
+    [_INIT_CALL_GENEXPR] = "_INIT_CALL_GENEXPR",
+    [_INIT_CALL_GENEXPR_r01] = "_INIT_CALL_GENEXPR_r01",
     [_INIT_CALL_PY_EXACT_ARGS] = "_INIT_CALL_PY_EXACT_ARGS",
     [_INIT_CALL_PY_EXACT_ARGS_r01] = "_INIT_CALL_PY_EXACT_ARGS_r01",
     [_INIT_CALL_PY_EXACT_ARGS_0] = "_INIT_CALL_PY_EXACT_ARGS_0",
@@ -6198,6 +6235,8 @@ const char *const _PyOpcode_uop_name[MAX_UOP_REGS_ID+1] = {
     [_MAYBE_EXPAND_METHOD_r00] = "_MAYBE_EXPAND_METHOD_r00",
     [_MAYBE_EXPAND_METHOD_KW] = "_MAYBE_EXPAND_METHOD_KW",
     [_MAYBE_EXPAND_METHOD_KW_r11] = "_MAYBE_EXPAND_METHOD_KW_r11",
+    [_MAYBE_MAKE_FUNCTION] = "_MAYBE_MAKE_FUNCTION",
+    [_MAYBE_MAKE_FUNCTION_r00] = "_MAYBE_MAKE_FUNCTION_r00",
     [_NOP] = "_NOP",
     [_NOP_r00] = "_NOP_r00",
     [_NOP_r11] = "_NOP_r11",
@@ -7046,6 +7085,8 @@ int _PyUop_num_popped(int opcode, int oparg)
             return 0;
         case _LOAD_ATTR_METHOD_LAZY_DICT:
             return 1;
+        case _MAYBE_MAKE_FUNCTION:
+            return 0;
         case _MAYBE_EXPAND_METHOD:
             return 0;
         case _PY_FRAME_GENERAL:
@@ -7088,6 +7129,10 @@ int _PyUop_num_popped(int opcode, int oparg)
             return 2 + oparg;
         case _PUSH_FRAME:
             return 1;
+        case _GUARD_CALLABLE_CODE:
+            return 0;
+        case _INIT_CALL_GENEXPR:
+            return 2 + oparg;
         case _GUARD_NOS_NULL:
             return 0;
         case _GUARD_THIRD_NULL:

@@ -1116,10 +1116,19 @@ make_gen(PyTypeObject *type, PyFunctionObject *func, PyCodeObject *code)
     gen->gi_exc_state.exc_value = NULL;
     gen->gi_exc_state.previous_item = NULL;
     gen->gi_iframe.f_executable = PyStackRef_None;
-    PyObject *name = FT_ATOMIC_LOAD_PTR_ACQUIRE(func->func_name);
+    PyObject *name, *qualname;
+    if (func->func_code == (PyObject *)code) {
+        name = FT_ATOMIC_LOAD_PTR_ACQUIRE(func->func_name);
+        qualname = FT_ATOMIC_LOAD_PTR_ACQUIRE(func->func_qualname);
+    }
+    else {
+        // A generator expression that runs with the function of its caller
+        // (CALL_GENEXPR)
+        name = code->co_name;
+        qualname = code->co_qualname;
+    }
     assert(name != NULL);
     gen->gi_name = Py_NewRef(name);
-    PyObject *qualname = FT_ATOMIC_LOAD_PTR_ACQUIRE(func->func_qualname);
     assert(qualname != NULL);
     gen->gi_qualname = Py_NewRef(qualname);
     _PyObject_GC_TRACK(gen);
@@ -1154,7 +1163,9 @@ make_coro(PyFunctionObject *func, PyCodeObject *code,
 PyObject *
 _Py_MakeCoro(PyFunctionObject *func)
 {
-    PyCodeObject *code = (PyCodeObject *)func->func_code;
+    // The code of the frame is not the code of the function for a generator
+    // expression that runs with the function of its caller (CALL_GENEXPR).
+    PyCodeObject *code = _PyFrame_GetCode(_PyThreadState_GET()->current_frame);
     int coro_flags = code->co_flags &
         (CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR);
     assert(coro_flags);

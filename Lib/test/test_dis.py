@@ -203,7 +203,6 @@ dis_bug1333982 = """\
 
 %3d           LOAD_COMMON_CONSTANT     0 (AssertionError)
               LOAD_CONST               1 (<code object <genexpr> at 0x..., file "%s", line %d>)
-              MAKE_FUNCTION
               LOAD_FAST_BORROW         0 (x)
               CALL                     0
 

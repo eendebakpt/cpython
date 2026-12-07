@@ -1954,6 +1954,8 @@ specialize_c_call(PyObject *callable, _Py_CODEUNIT *instr, int nargs)
     }
 }
 
+static int kind_specialization_enabled(void);
+
 Py_NO_INLINE void
 _Py_Specialize_Call(_PyStackRef callable_st, _PyStackRef self_or_null_st, _Py_CODEUNIT *instr, int nargs)
 {
@@ -1984,6 +1986,19 @@ _Py_Specialize_Call(_PyStackRef callable_st, _PyStackRef self_or_null_st, _Py_CO
         }
         else {
             SPECIALIZATION_FAIL(CALL, SPEC_FAIL_CALL_BOUND_METHOD);
+            fail = -1;
+        }
+    }
+    else if (PyCode_Check(callable)) {
+        /* A generator expression compiled without MAKE_FUNCTION */
+        if (nargs == 1 && !PyStackRef_IsNull(self_or_null_st)
+            && kind_specialization_enabled())
+        {
+            specialize(instr, CALL_GENEXPR);
+            fail = 0;
+        }
+        else {
+            SPECIALIZATION_FAIL(CALL, SPEC_FAIL_OTHER);
             fail = -1;
         }
     }

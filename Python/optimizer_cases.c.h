@@ -4257,6 +4257,10 @@
             break;
         }
 
+        case _MAYBE_MAKE_FUNCTION: {
+            break;
+        }
+
         case _MAYBE_EXPAND_METHOD: {
             JitOptRef *args;
             JitOptRef self_or_null;
@@ -4490,6 +4494,20 @@
         }
 
         /* _START_LAZY_CORO is not a viable micro-op for tier 2 */
+
+        case _GUARD_CALLABLE_CODE: {
+            break;
+        }
+
+        case _INIT_CALL_GENEXPR: {
+            JitOptRef new_frame;
+            new_frame = sym_new_not_null(ctx);
+            CHECK_STACK_BOUNDS(-1 - oparg);
+            stack_pointer[-2 - oparg] = new_frame;
+            stack_pointer += -1 - oparg;
+            ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+            break;
+        }
 
         case _GUARD_NOS_NULL: {
             JitOptRef null;

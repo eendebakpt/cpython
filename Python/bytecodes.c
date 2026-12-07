@@ -4853,6 +4853,7 @@ dummy_func(
             CALL_BOUND_METHOD_EXACT_ARGS_AWAITED,
             CALL_PY_GENERAL_AWAITED,
             CALL_BOUND_METHOD_GENERAL_AWAITED,
+            CALL_GENEXPR,
 
             CALL_LIST_APPEND_UNIQUE,
         };
@@ -4867,6 +4868,25 @@ dummy_func(
             OPCODE_DEFERRED_INC(CALL);
             ADVANCE_ADAPTIVE_COUNTER(this_instr[1].counter);
             #endif  /* ENABLE_SPECIALIZATION */
+        }
+
+        // A generator expression that needs no closure is compiled without
+        // MAKE_FUNCTION: the callable is its code object. CALL_GENEXPR runs it
+        // with the function of the caller; here its function is made.
+        op(_MAYBE_MAKE_FUNCTION, (callable, self_or_null, unused[oparg] -- callable, self_or_null, unused[oparg])) {
+            if (PyStackRef_TYPE(callable) == &PyCode_Type) {
+                PyObject *codeobj = PyStackRef_AsPyObjectBorrow(callable);
+                PyFunctionObject *func_obj = (PyFunctionObject *)
+                    PyFunction_New(codeobj, GLOBALS());
+                if (func_obj == NULL) {
+                    ERROR_NO_POP();
+                }
+                _PyFunction_SetVersion(
+                    func_obj, ((PyCodeObject *)codeobj)->co_version);
+                _PyStackRef temp = callable;
+                callable = PyStackRef_FromPyObjectSteal((PyObject *)func_obj);
+                PyStackRef_CLOSE(temp);
+            }
         }
 
         op(_MAYBE_EXPAND_METHOD, (callable, self_or_null, unused[oparg] -- callable, self_or_null, unused[oparg])) {
@@ -4956,8 +4976,8 @@ dummy_func(
             ERROR_IF(err);
         }
 
-        macro(CALL) = _SPECIALIZE_CALL + unused/2 + _MAYBE_EXPAND_METHOD + _DO_CALL + _CHECK_PERIODIC_AT_END;
-        macro(INSTRUMENTED_CALL) = unused/3 + _MAYBE_EXPAND_METHOD + _MONITOR_CALL + _DO_CALL + _CHECK_PERIODIC_AT_END;
+        macro(CALL) = _SPECIALIZE_CALL + unused/2 + _MAYBE_MAKE_FUNCTION + _MAYBE_EXPAND_METHOD + _DO_CALL + _CHECK_PERIODIC_AT_END;
+        macro(INSTRUMENTED_CALL) = unused/3 + _MAYBE_MAKE_FUNCTION + _MAYBE_EXPAND_METHOD + _MONITOR_CALL + _DO_CALL + _CHECK_PERIODIC_AT_END;
 
         op(_PY_FRAME_GENERAL, (callable, self_or_null, args[oparg] -- new_frame)) {
             PyObject *callable_o = PyStackRef_AsPyObjectBorrow(callable);
@@ -5226,6 +5246,42 @@ dummy_func(
             _CHECK_RECURSION_REMAINING +
             _INIT_CALL_PY_EXACT_ARGS +
             _START_LAZY_CORO +
+            _SAVE_RETURN_OFFSET +
+            _PUSH_FRAME;
+
+        op(_GUARD_CALLABLE_CODE, (callable, self_or_null, unused[oparg] -- callable, self_or_null, unused[oparg])) {
+            DEOPT_IF(PyStackRef_TYPE(callable) != &PyCode_Type);
+            DEOPT_IF(PyStackRef_IsNull(self_or_null));
+            DEOPT_IF(oparg != 0);
+            PyCodeObject *code = (PyCodeObject *)PyStackRef_AsPyObjectBorrow(callable);
+            DEOPT_IF(!_PyThreadState_HasStackSpace(tstate, code->co_framesize));
+        }
+
+        op(_INIT_CALL_GENEXPR, (callable, iterable, args[oparg] -- new_frame)) {
+            assert(oparg == 0);
+            (void)args;
+            PyCodeObject *code = (PyCodeObject *)PyStackRef_AsPyObjectBorrow(callable);
+            STAT_INC(CALL, hit);
+            // The frame has the function of the caller, for its globals
+            // and builtins.
+            _PyInterpreterFrame *pushed_frame = _PyFrame_PushUncheckedForCode(
+                tstate, PyStackRef_DUP(frame->f_funcobj), code, 1, frame);
+            pushed_frame->localsplus[0] = iterable;
+            _PyStackRef temp = callable;
+            INPUTS_DEAD();
+            // The constants of the caller keep the code object alive.
+            PyStackRef_CLOSE(temp);
+            new_frame = PyStackRef_Wrap(pushed_frame);
+        }
+
+        // The call of a generator expression that needs no closure
+        switch_op macro(CALL_GENEXPR) =
+            unused/1 +
+            unused/2 +
+            _CHECK_PEP_523 +
+            _GUARD_CALLABLE_CODE +
+            _CHECK_RECURSION_REMAINING +
+            _INIT_CALL_GENEXPR +
             _SAVE_RETURN_OFFSET +
             _PUSH_FRAME;
 

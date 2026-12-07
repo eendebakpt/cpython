@@ -893,6 +893,107 @@ _PyEval_SwitchOp_CALL_BOUND_METHOD_GENERAL_AWAITED(PyThreadState *tstate, _PyInt
 }
 
 static Py_NO_INLINE _PySwitchOpResult
+_PyEval_SwitchOp_CALL_GENEXPR(PyThreadState *tstate, _PyInterpreterFrame *frame,
+    _PyStackRef *stack_pointer, _Py_CODEUNIT *this_instr, int oparg)
+{
+    (void)tstate;
+    (void)oparg;
+    // The instruction is as long as its family's generic instruction.
+    _Py_CODEUNIT *next_instr = this_instr + 1 + INLINE_CACHE_ENTRIES_CALL;
+    SWITCH_CASE_STATS(SWITCH_CASE_CALL_GENEXPR);
+    static_assert(INLINE_CACHE_ENTRIES_CALL == 3, "incorrect cache size");
+    _PyStackRef callable;
+    _PyStackRef self_or_null;
+    _PyStackRef iterable;
+    _PyStackRef *args;
+    _PyStackRef new_frame;
+    /* Skip 1 cache entry */
+    /* Skip 2 cache entries */
+    // _CHECK_PEP_523
+    {
+        if (IS_PEP523_HOOKED(tstate)) {
+            SWITCH_OP_DEOPT_RETURN(CALL);
+        }
+    }
+    // _GUARD_CALLABLE_CODE
+    {
+        self_or_null = stack_pointer[-1 - oparg];
+        callable = stack_pointer[-2 - oparg];
+        if (PyStackRef_TYPE(callable) != &PyCode_Type) {
+            SWITCH_OP_DEOPT_RETURN(CALL);
+        }
+        if (PyStackRef_IsNull(self_or_null)) {
+            SWITCH_OP_DEOPT_RETURN(CALL);
+        }
+        if (oparg != 0) {
+            SWITCH_OP_DEOPT_RETURN(CALL);
+        }
+        PyCodeObject *code = (PyCodeObject *)PyStackRef_AsPyObjectBorrow(callable);
+        if (!_PyThreadState_HasStackSpace(tstate, code->co_framesize)) {
+            SWITCH_OP_DEOPT_RETURN(CALL);
+        }
+    }
+    // _CHECK_RECURSION_REMAINING
+    {
+        if (tstate->py_recursion_remaining <= 1) {
+            SWITCH_OP_DEOPT_RETURN(CALL);
+        }
+    }
+    // _INIT_CALL_GENEXPR
+    {
+        args = &stack_pointer[-oparg];
+        iterable = self_or_null;
+        assert(oparg == 0);
+        (void)args;
+        PyCodeObject *code = (PyCodeObject *)PyStackRef_AsPyObjectBorrow(callable);
+        STAT_INC(CALL, hit);
+        _PyFrame_SetStackPointer(frame, stack_pointer);
+        _PyFrame_StackPointerValidate(frame);
+        _PyInterpreterFrame *pushed_frame = _PyFrame_PushUncheckedForCode(
+            tstate, PyStackRef_DUP(frame->f_funcobj), code, 1, frame);
+        _PyFrame_StackPointerInvalidate(frame);
+        pushed_frame->localsplus[0] = iterable;
+        _PyStackRef temp = callable;
+        stack_pointer += -2 - oparg;
+        ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+        _PyFrame_SetStackPointer(frame, stack_pointer);
+        _PyFrame_StackPointerValidate(frame);
+        PyStackRef_CLOSE(temp);
+        _PyFrame_StackPointerInvalidate(frame);
+        new_frame = PyStackRef_Wrap(pushed_frame);
+    }
+    // _SAVE_RETURN_OFFSET
+    {
+        #if TIER_ONE
+        frame->return_offset = (uint16_t)(next_instr - this_instr);
+        #endif
+        #if TIER_TWO
+        frame->return_offset = oparg;
+        #endif
+    }
+    // _PUSH_FRAME
+    {
+        assert(!IS_PEP523_HOOKED(tstate));
+        _PyInterpreterFrame *temp = PyStackRef_Unwrap(new_frame);
+        assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+        _PyFrame_StackPointerValidate(frame);
+        assert(temp->previous == frame || temp->previous->previous == frame);
+        CALL_STAT_INC(inlined_py_calls);
+        frame = tstate->current_frame = temp;
+        tstate->py_recursion_remaining--;
+        stack_pointer = _PyFrame_GetStackPointer(frame);
+        _PyFrame_StackPointerInvalidate(frame);
+        LOAD_IP(0);
+        #ifdef Py_DEBUG
+        assert(frame->previous->stackpointer_valid == 1);
+        #endif
+        DTRACE_FUNCTION_ENTRY();
+        LLTRACE_RESUME_FRAME();
+    }
+    SWITCH_OP_ENTER_FRAME();
+}
+
+static Py_NO_INLINE _PySwitchOpResult
 _PyEval_SwitchOp_CALL_KW_BOUND_METHOD_AWAITED(PyThreadState *tstate, _PyInterpreterFrame *frame,
     _PyStackRef *stack_pointer, _Py_CODEUNIT *this_instr, int oparg)
 {
@@ -1870,6 +1971,7 @@ static _PySwitchOpResult (*const _PySwitchOp_Func[SWITCH_OP_NCASES])(
     [SWITCH_CASE_BINARY_OP_TRUEDIV_FLOAT] = _PyEval_SwitchOp_BINARY_OP_TRUEDIV_FLOAT,
     [SWITCH_CASE_CALL_BOUND_METHOD_EXACT_ARGS_AWAITED] = _PyEval_SwitchOp_CALL_BOUND_METHOD_EXACT_ARGS_AWAITED,
     [SWITCH_CASE_CALL_BOUND_METHOD_GENERAL_AWAITED] = _PyEval_SwitchOp_CALL_BOUND_METHOD_GENERAL_AWAITED,
+    [SWITCH_CASE_CALL_GENEXPR] = _PyEval_SwitchOp_CALL_GENEXPR,
     [SWITCH_CASE_CALL_KW_BOUND_METHOD_AWAITED] = _PyEval_SwitchOp_CALL_KW_BOUND_METHOD_AWAITED,
     [SWITCH_CASE_CALL_KW_PY_AWAITED] = _PyEval_SwitchOp_CALL_KW_PY_AWAITED,
     [SWITCH_CASE_CALL_LIST_APPEND_UNIQUE] = _PyEval_SwitchOp_CALL_LIST_APPEND_UNIQUE,

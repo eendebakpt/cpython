@@ -5176,7 +5176,15 @@ codegen_comprehension(compiler *c, expr_ty e, int type,
     }
 
     loc = LOC(e);
-    if (codegen_make_closure(c, loc, co, 0) < 0) {
+    if (type == COMP_GENEXP && co->co_nfreevars == 0) {
+        /* A generator expression that needs no closure is called as a
+           code object: CALL runs it with the function of the caller
+           (CALL_GENEXPR) instead of making a function for it. */
+        if (codegen_addop_load_const(c, loc, (PyObject *)co) < 0) {
+            goto error;
+        }
+    }
+    else if (codegen_make_closure(c, loc, co, 0) < 0) {
         goto error;
     }
     Py_CLEAR(co);
