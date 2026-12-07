@@ -4,6 +4,7 @@
 
 #include "pycore_bytesobject.h"   // _PyBytes_Concat
 #include "pycore_call.h"          // _Py_METH_CALL_FLAGS
+#include "pycore_ceval.h"        // _PyMapObject
 #include "pycore_code.h"
 #include "pycore_critical_section.h"
 #include "pycore_descrobject.h"   // _PyMethodWrapper_Type
@@ -323,6 +324,27 @@ _PyCode_Quicken(_Py_CODEUNIT *instructions, Py_ssize_t size, int enable_counters
 #define SPEC_FAIL_CONTAINS_OP_LIST       11
 #define SPEC_FAIL_CONTAINS_OP_USER_CLASS 12
 
+/* In the free-threaded build, a container that nothing else references
+   cannot be reached by another thread, so its specialized instructions can
+   skip the lock: the _UNIQUE cases of SWITCH_OP guard on the reference
+   count instead. The other builds never take the lock. */
+#ifndef SWITCH_OP_UNIQUE_CASES
+#  ifdef Py_GIL_DISABLED
+#    define SWITCH_OP_UNIQUE_CASES 1
+#  else
+#    define SWITCH_OP_UNIQUE_CASES 0
+#  endif
+#endif
+
+static inline int
+unique_case(PyObject *container, int unique_opcode, int locked_opcode)
+{
+    if (SWITCH_OP_UNIQUE_CASES && _PyObject_IsUniquelyReferenced(container)) {
+        return unique_opcode;
+    }
+    return locked_opcode;
+}
+
 static inline int
 set_opcode(_Py_CODEUNIT *instr, uint8_t opcode)
 {
@@ -361,10 +383,38 @@ load_counter(_Py_BackoffCounter *counter)
 }
 
 static inline void
-specialize(_Py_CODEUNIT *instr, uint8_t specialized_opcode)
+specialize(_Py_CODEUNIT *instr, int specialized_opcode)
 {
     assert(!PyErr_Occurred());
-    if (!set_opcode(instr, specialized_opcode)) {
+    if (IS_SWITCH_OP_PSEUDO_OPCODE(specialized_opcode)) {
+        /* A specialization folded into SWITCH_OP: the case number takes the
+           place of the adaptive counter. Write it before the opcode, so that
+           SWITCH_OP never runs with a stale counter as its case. */
+        uint16_t switch_case = (uint16_t)(specialized_opcode - SWITCH_OP_PSEUDO_BASE);
+        assert(switch_case < SWITCH_OP_NCASES);
+        static_assert(SWITCH_OP_NCASES <= SWITCH_OP_MAX_CASES,
+                      "too many cases for the SWITCH_OP counter slot");
+        int generic = _PySwitchOp_Deopt[switch_case];
+        assert(_PyOpcode_Deopt[instr->op.code] == generic
+               || (instr->op.code == SWITCH_OP
+                   && _PySwitchOp_Deopt[_PySwitchOp_Case(instr)] == generic));
+        /* Keep the backoff bits of the counter: when SWITCH_OP runs out of
+           misses it hands the instruction back to its adaptive form, whose
+           failed specialization attempts back off from them. */
+        uint16_t backoff = load_counter((_Py_BackoffCounter *)instr + 1).value_and_backoff & BACKOFF_MASK;
+        if (backoff > MAX_BACKOFF) {
+            backoff = MAX_BACKOFF;
+        }
+        FT_ATOMIC_STORE_UINT16_RELAXED(instr[1].cache, _PySwitchOp_Counter(switch_case, backoff));
+        if (!set_opcode(instr, SWITCH_OP)) {
+            STAT_INC(generic, failure);
+            SPECIALIZATION_FAIL(generic, SPEC_FAIL_OTHER);
+            return;
+        }
+        STAT_INC(generic, success);
+        return;
+    }
+    if (!set_opcode(instr, (uint8_t)specialized_opcode)) {
         STAT_INC(_PyOpcode_Deopt[specialized_opcode], failure);
         SPECIALIZATION_FAIL(_PyOpcode_Deopt[specialized_opcode],
                             SPEC_FAIL_OTHER);
@@ -379,7 +429,9 @@ unspecialize(_Py_CODEUNIT *instr)
 {
     assert(!PyErr_Occurred());
     uint8_t opcode = FT_ATOMIC_LOAD_UINT8_RELAXED(instr->op.code);
-    uint8_t generic_opcode = _PyOpcode_Deopt[opcode];
+    uint8_t generic_opcode = (opcode == SWITCH_OP)
+        ? _PySwitchOp_Deopt[_PySwitchOp_Case(instr)]
+        : _PyOpcode_Deopt[opcode];
     STAT_INC(generic_opcode, failure);
     if (!set_opcode(instr, generic_opcode)) {
         SPECIALIZATION_FAIL(generic_opcode, SPEC_FAIL_OTHER);
@@ -1594,7 +1646,8 @@ _Py_Specialize_StoreSubscr(_PyStackRef container_st, _PyStackRef sub_st, _Py_COD
             if (_PyLong_IsNonNegativeCompact((PyLongObject *)sub)
                 && ((PyLongObject *)sub)->long_value.ob_digit[0] < (size_t)PyList_GET_SIZE(container))
             {
-                specialize(instr, STORE_SUBSCR_LIST_INT);
+                specialize(instr, unique_case(container, STORE_SUBSCR_LIST_INT_UNIQUE,
+                                              STORE_SUBSCR_LIST_INT));
                 return;
             }
             else {
@@ -1618,6 +1671,12 @@ _Py_Specialize_StoreSubscr(_PyStackRef container_st, _PyStackRef sub_st, _Py_COD
         container_type->tp_as_mapping->mp_ass_subscript == _PyDict_StoreSubscript)
     {
         specialize(instr, STORE_SUBSCR_DICT);
+        return;
+    }
+    if (container_type == &PyByteArray_Type
+        && PyLong_CheckExact(sub) && _PyLong_IsNonNegativeCompact((PyLongObject *)sub))
+    {
+        specialize(instr, STORE_SUBSCR_BYTEARRAY_INT);
         return;
     }
     SPECIALIZATION_FAIL(STORE_SUBSCR, store_subscr_fail_kind(container, sub));
@@ -1731,7 +1790,8 @@ specialize_method_descriptor(PyMethodDescrObject *descr, PyObject *self_or_null,
             if ((PyObject *)descr == list_append && oparg == 1) {
                 assert(self_or_null != NULL);
                 if (PyList_CheckExact(self_or_null)) {
-                    specialize(instr, CALL_LIST_APPEND);
+                    specialize(instr, unique_case(self_or_null, CALL_LIST_APPEND_UNIQUE,
+                                                  CALL_LIST_APPEND));
                     return 0;
                 }
             }
@@ -1749,6 +1809,16 @@ specialize_method_descriptor(PyMethodDescrObject *descr, PyObject *self_or_null,
     }
     specialize(instr, CALL_NON_PY_GENERAL);
     return 0;
+}
+
+static bool
+is_awaited_coroutine_call(_Py_CODEUNIT *instr, int cache_entries,
+                          PyCodeObject *code)
+{
+    _Py_CODEUNIT next = instr[1 + cache_entries];
+    return (next.op.code == GET_AWAITABLE &&
+            (next.op.arg & GET_AWAITABLE_AWAITED_CALL) &&
+            (code->co_flags & CO_COROUTINE));
 }
 
 static int
@@ -1781,8 +1851,18 @@ specialize_py_call(PyFunctionObject *func, _Py_CODEUNIT *instr, int nargs,
         return -1;
     }
     write_u32(cache->func_version, version);
-    uint8_t opcode;
-    if (argcount == nargs + bound_method) {
+    int opcode;
+    if (is_awaited_coroutine_call(instr, INLINE_CACHE_ENTRIES_CALL, code)) {
+        if (argcount == nargs + bound_method) {
+            opcode = bound_method ? CALL_BOUND_METHOD_EXACT_ARGS_AWAITED
+                                  : CALL_PY_EXACT_ARGS_AWAITED;
+        }
+        else {
+            opcode = bound_method ? CALL_BOUND_METHOD_GENERAL_AWAITED
+                                  : CALL_PY_GENERAL_AWAITED;
+        }
+    }
+    else if (argcount == nargs + bound_method) {
         opcode =
             bound_method ? CALL_BOUND_METHOD_EXACT_ARGS : CALL_PY_EXACT_ARGS;
     }
@@ -1820,7 +1900,13 @@ specialize_py_call_kw(PyFunctionObject *func, _Py_CODEUNIT *instr, int nargs,
         return -1;
     }
     write_u32(cache->func_version, version);
-    specialize(instr, bound_method ? CALL_KW_BOUND_METHOD : CALL_KW_PY);
+    if (is_awaited_coroutine_call(instr, INLINE_CACHE_ENTRIES_CALL_KW, code)) {
+        specialize(instr, bound_method ? CALL_KW_BOUND_METHOD_AWAITED
+                                       : CALL_KW_PY_AWAITED);
+    }
+    else {
+        specialize(instr, bound_method ? CALL_KW_BOUND_METHOD : CALL_KW_PY);
+    }
     return 0;
 }
 
@@ -1868,6 +1954,8 @@ specialize_c_call(PyObject *callable, _Py_CODEUNIT *instr, int nargs)
     }
 }
 
+static int kind_specialization_enabled(void);
+
 Py_NO_INLINE void
 _Py_Specialize_Call(_PyStackRef callable_st, _PyStackRef self_or_null_st, _Py_CODEUNIT *instr, int nargs)
 {
@@ -1898,6 +1986,19 @@ _Py_Specialize_Call(_PyStackRef callable_st, _PyStackRef self_or_null_st, _Py_CO
         }
         else {
             SPECIALIZATION_FAIL(CALL, SPEC_FAIL_CALL_BOUND_METHOD);
+            fail = -1;
+        }
+    }
+    else if (PyCode_Check(callable)) {
+        /* A generator expression compiled without MAKE_FUNCTION */
+        if (nargs == 1 && !PyStackRef_IsNull(self_or_null_st)
+            && kind_specialization_enabled())
+        {
+            specialize(instr, CALL_GENEXPR);
+            fail = 0;
+        }
+        else {
+            SPECIALIZATION_FAIL(CALL, SPEC_FAIL_OTHER);
             fail = -1;
         }
     }
@@ -2246,6 +2347,49 @@ LONG_FLOAT_ACTION(compactlong_float_multiply, *)
 LONG_FLOAT_ACTION(compactlong_float_true_div, /)
 #undef LONG_FLOAT_ACTION
 
+/* Kind-indexed specializations can be switched off at runtime with
+   sys._inplace_mode = 0, so that A/B measurements can use one binary. */
+static int
+kind_specialization_enabled(void)
+{
+    PyObject *v = PySys_GetObject("_inplace_mode");
+    return v == NULL || !PyLong_CheckExact(v) || PyLong_AsLong(v) != 0;
+}
+
+static int
+binary_op_inplace_target(_PyStackRef lhs_st, _PyStackRef rhs_st)
+{
+    /* The mutated operand must be an owned stack reference to a uniquely
+       referenced object. A borrowed reference (LOAD_FAST_BORROW) can have a
+       refcount of 1 while a local still names the object. */
+    if (PyStackRef_RefcountOnObject(lhs_st) &&
+        _PyObject_IsUniquelyReferenced(PyStackRef_AsPyObjectBorrow(lhs_st))) {
+        return 0;
+    }
+    if (PyStackRef_RefcountOnObject(rhs_st) &&
+        _PyObject_IsUniquelyReferenced(PyStackRef_AsPyObjectBorrow(rhs_st))) {
+        return 1;
+    }
+    return -1;
+}
+
+static int
+specialize_binary_op_inplace(_Py_CODEUNIT *instr, _PyStackRef lhs_st,
+                             _PyStackRef rhs_st, int kind_left)
+{
+    if (!kind_specialization_enabled()) {
+        return 0;
+    }
+    int side = binary_op_inplace_target(lhs_st, rhs_st);
+    if (side < 0) {
+        return 0;
+    }
+    _PyBinaryOpCache *cache = (_PyBinaryOpCache *)(instr + 1);
+    cache->external_cache[0] = (uint16_t)(kind_left + side);
+    specialize(instr, BINARY_OP_INPLACE);
+    return 1;
+}
+
 static _PyBinaryOpSpecializationDescr binaryop_extend_descrs[] = {
     /* long-long arithmetic: guards also check _PyLong_IsCompact, so
        type alone is not sufficient to eliminate the guard. */
@@ -2366,10 +2510,16 @@ _Py_Specialize_BinaryOp(_PyStackRef lhs_st, _PyStackRef rhs_st, _Py_CODEUNIT *in
                 return;
             }
             if (_PyLong_CheckExactAndCompact(lhs) && _PyLong_CheckExactAndCompact(rhs)) {
+                if (specialize_binary_op_inplace(instr, lhs_st, rhs_st, INPLACE_INT_ADD_L)) {
+                    return;
+                }
                 specialize(instr, BINARY_OP_ADD_INT);
                 return;
             }
             if (PyFloat_CheckExact(lhs)) {
+                if (specialize_binary_op_inplace(instr, lhs_st, rhs_st, INPLACE_FLOAT_ADD_L)) {
+                    return;
+                }
                 specialize(instr, BINARY_OP_ADD_FLOAT);
                 return;
             }
@@ -2380,10 +2530,16 @@ _Py_Specialize_BinaryOp(_PyStackRef lhs_st, _PyStackRef rhs_st, _Py_CODEUNIT *in
                 break;
             }
             if (_PyLong_CheckExactAndCompact(lhs) && _PyLong_CheckExactAndCompact(rhs)) {
+                if (specialize_binary_op_inplace(instr, lhs_st, rhs_st, INPLACE_INT_MUL_L)) {
+                    return;
+                }
                 specialize(instr, BINARY_OP_MULTIPLY_INT);
                 return;
             }
             if (PyFloat_CheckExact(lhs)) {
+                if (specialize_binary_op_inplace(instr, lhs_st, rhs_st, INPLACE_FLOAT_MUL_L)) {
+                    return;
+                }
                 specialize(instr, BINARY_OP_MULTIPLY_FLOAT);
                 return;
             }
@@ -2394,11 +2550,57 @@ _Py_Specialize_BinaryOp(_PyStackRef lhs_st, _PyStackRef rhs_st, _Py_CODEUNIT *in
                 break;
             }
             if (_PyLong_CheckExactAndCompact(lhs) && _PyLong_CheckExactAndCompact(rhs)) {
+                if (specialize_binary_op_inplace(instr, lhs_st, rhs_st, INPLACE_INT_SUB_L)) {
+                    return;
+                }
                 specialize(instr, BINARY_OP_SUBTRACT_INT);
                 return;
             }
             if (PyFloat_CheckExact(lhs)) {
+                if (specialize_binary_op_inplace(instr, lhs_st, rhs_st, INPLACE_FLOAT_SUB_L)) {
+                    return;
+                }
                 specialize(instr, BINARY_OP_SUBTRACT_FLOAT);
+                return;
+            }
+            break;
+        case NB_TRUE_DIVIDE:
+        case NB_INPLACE_TRUE_DIVIDE:
+            if (PyFloat_CheckExact(lhs) && PyFloat_CheckExact(rhs)) {
+                if (specialize_binary_op_inplace(instr, lhs_st, rhs_st, INPLACE_FLOAT_TRUEDIV_L)) {
+                    return;
+                }
+                specialize(instr, BINARY_OP_TRUEDIV_FLOAT);
+                return;
+            }
+            break;
+        case NB_FLOOR_DIVIDE:
+        case NB_INPLACE_FLOOR_DIVIDE:
+        case NB_REMAINDER:
+        case NB_INPLACE_REMAINDER:
+            if (_PyLong_CheckExactAndCompact(lhs) && _PyLong_CheckExactAndCompact(rhs)
+                && !_PyLong_IsZero((PyLongObject *)rhs))
+            {
+                int floor_div = (oparg == NB_FLOOR_DIVIDE || oparg == NB_INPLACE_FLOOR_DIVIDE);
+                specialize(instr, floor_div ? BINARY_OP_FLOOR_DIVIDE_INT : BINARY_OP_REMAINDER_INT);
+                return;
+            }
+            break;
+        case NB_LSHIFT:
+        case NB_INPLACE_LSHIFT:
+            if (_PyLong_CheckExactAndCompact(lhs) && _PyLong_CheckExactAndCompact(rhs)
+                && (size_t)_PyLong_CompactValue((PyLongObject *)rhs) <= 32 && sizeof(Py_ssize_t) >= 8)
+            {
+                specialize(instr, BINARY_OP_LSHIFT_INT);
+                return;
+            }
+            break;
+        case NB_RSHIFT:
+        case NB_INPLACE_RSHIFT:
+            if (_PyLong_CheckExactAndCompact(lhs) && _PyLong_CheckExactAndCompact(rhs)
+                && !_PyLong_IsNegative((PyLongObject *)rhs))
+            {
+                specialize(instr, BINARY_OP_RSHIFT_INT);
                 return;
             }
             break;
@@ -2410,6 +2612,14 @@ _Py_Specialize_BinaryOp(_PyStackRef lhs_st, _PyStackRef rhs_st, _Py_CODEUNIT *in
                 }
                 if (PyTuple_CheckExact(lhs)) {
                     specialize(instr, BINARY_OP_SUBSCR_TUPLE_INT);
+                    return;
+                }
+                if (PyBytes_CheckExact(lhs)) {
+                    specialize(instr, BINARY_OP_SUBSCR_BYTES_INT);
+                    return;
+                }
+                if (PyByteArray_CheckExact(lhs)) {
+                    specialize(instr, BINARY_OP_SUBSCR_BYTEARRAY_INT);
                     return;
                 }
                 if (PyUnicode_CheckExact(lhs) && _PyLong_IsNonNegativeCompact((PyLongObject*)rhs)) {
@@ -2510,7 +2720,7 @@ _Py_Specialize_CompareOp(_PyStackRef lhs_st, _PyStackRef rhs_st, _Py_CODEUNIT *i
 {
     PyObject *lhs = PyStackRef_AsPyObjectBorrow(lhs_st);
     PyObject *rhs = PyStackRef_AsPyObjectBorrow(rhs_st);
-    uint8_t specialized_op;
+    int specialized_op;
 
     assert(ENABLE_SPECIALIZATION);
     assert(_PyOpcode_Caches[COMPARE_OP] == INLINE_CACHE_ENTRIES_COMPARE_OP);
@@ -2579,6 +2789,16 @@ _Py_Specialize_UnpackSequence(_PyStackRef seq_st, _Py_CODEUNIT *instr, int oparg
         if (PyTuple_GET_SIZE(seq) != oparg) {
             SPECIALIZATION_FAIL(UNPACK_SEQUENCE, SPEC_FAIL_EXPECTED_ERROR);
             unspecialize(instr);
+            return;
+        }
+        /* A tuple that is only referenced from the stack (a fresh return
+           value, typically) can give up its items without refcount traffic.
+           The handler falls back to increfing when a later tuple is shared. */
+        if (PyStackRef_RefcountOnObject(seq_st) &&
+            _PyObject_IsUniquelyReferenced(seq))
+        {
+            specialize(instr, oparg == 2 ? UNPACK_SEQUENCE_STEAL_TWO_TUPLE
+                                         : UNPACK_SEQUENCE_STEAL_TUPLE);
             return;
         }
         if (PyTuple_GET_SIZE(seq) == 2) {
@@ -2708,6 +2928,20 @@ _Py_Specialize_ForIter(_PyStackRef iter, _PyStackRef null_or_index, _Py_CODEUNIT
             specialize(instr, FOR_ITER_GEN);
             return;
         }
+        else if (tp == &PyMap_Type) {
+            _PyMapObject *lz = (_PyMapObject *)iter_o;
+            // oparg <= 255: the unwinding code reads the jump offset
+            // of FOR_ITER_MAP without EXTENDED_ARG.
+            if (PyTuple_GET_SIZE(lz->iters) == 1
+                && oparg <= 255
+                && Py_TYPE(lz->func) == &PyFunction_Type
+                && kind_specialization_enabled()
+                && _PyInterpreterState_IsSpecializationEnabled(_PyInterpreterState_GET()))
+            {
+                specialize(instr, FOR_ITER_MAP);
+                return;
+            }
+        }
     }
     else {
         if (tp->_tp_iteritem != NULL) {
@@ -2835,6 +3069,16 @@ check_type_always_true(PyTypeObject *ty)
     return 0;
 }
 
+const _PyToBoolSizedDescr _PyToBoolSized_Table[TO_BOOL_SIZED_NKINDS] = {
+    [TO_BOOL_SIZED_DICT] = {&PyDict_Type, offsetof(PyDictObject, ma_used)},
+    [TO_BOOL_SIZED_FROZENDICT] = {&PyFrozenDict_Type, offsetof(PyDictObject, ma_used)},
+    [TO_BOOL_SIZED_TUPLE] = {&PyTuple_Type, offsetof(PyVarObject, ob_size)},
+    [TO_BOOL_SIZED_BYTES] = {&PyBytes_Type, offsetof(PyVarObject, ob_size)},
+    [TO_BOOL_SIZED_BYTEARRAY] = {&PyByteArray_Type, offsetof(PyVarObject, ob_size)},
+    [TO_BOOL_SIZED_SET] = {&PySet_Type, offsetof(PySetObject, used)},
+    [TO_BOOL_SIZED_FROZENSET] = {&PyFrozenSet_Type, offsetof(PySetObject, used)},
+};
+
 Py_NO_INLINE void
 _Py_Specialize_ToBool(_PyStackRef value_o, _Py_CODEUNIT *instr)
 {
@@ -2842,7 +3086,7 @@ _Py_Specialize_ToBool(_PyStackRef value_o, _Py_CODEUNIT *instr)
     assert(_PyOpcode_Caches[TO_BOOL] == INLINE_CACHE_ENTRIES_TO_BOOL);
     _PyToBoolCache *cache = (_PyToBoolCache *)(instr + 1);
     PyObject *value = PyStackRef_AsPyObjectBorrow(value_o);
-    uint8_t specialized_op;
+    int specialized_op;
     if (PyBool_Check(value)) {
         specialized_op = TO_BOOL_BOOL;
         goto success;
@@ -2862,6 +3106,15 @@ _Py_Specialize_ToBool(_PyStackRef value_o, _Py_CODEUNIT *instr)
     if (PyUnicode_CheckExact(value)) {
         specialized_op = TO_BOOL_STR;
         goto success;
+    }
+    if (kind_specialization_enabled()) {
+        for (int kind = 0; kind < TO_BOOL_SIZED_NKINDS; kind++) {
+            if (Py_TYPE(value) == _PyToBoolSized_Table[kind].type) {
+                cache->version[0] = (uint16_t)kind;
+                specialized_op = TO_BOOL_SIZED;
+                goto success;
+            }
+        }
     }
     if (PyType_HasFeature(Py_TYPE(value), Py_TPFLAGS_HEAPTYPE)) {
         unsigned int version = 0;
@@ -2890,6 +3143,26 @@ success:
     specialize(instr, specialized_op);
 }
 
+Py_NO_INLINE void
+_Py_Specialize_UnaryNegative(_PyStackRef value_st, _Py_CODEUNIT *instr)
+{
+    assert(ENABLE_SPECIALIZATION);
+    assert(_PyOpcode_Caches[UNARY_NEGATIVE] == INLINE_CACHE_ENTRIES_UNARY_NEGATIVE);
+    _PyUnaryNegativeCache *cache = (_PyUnaryNegativeCache *)(instr + 1);
+    PyObject *value = PyStackRef_AsPyObjectBorrow(value_st);
+    if (kind_specialization_enabled() &&
+        PyFloat_CheckExact(value) &&
+        PyStackRef_RefcountOnObject(value_st) &&
+        _PyObject_IsUniquelyReferenced(value))
+    {
+        cache->kind = UNARY_NEGATIVE_INPLACE_FLOAT;
+        specialize(instr, UNARY_NEGATIVE_INPLACE);
+        return;
+    }
+    SPECIALIZATION_FAIL(UNARY_NEGATIVE, SPEC_FAIL_OTHER);
+    unspecialize(instr);
+}
+
 #ifdef Py_STATS
 static int
 containsop_fail_kind(PyObject *value) {
@@ -2915,7 +3188,7 @@ _Py_Specialize_ContainsOp(_PyStackRef value_st, _Py_CODEUNIT *instr)
     PyObject *value = PyStackRef_AsPyObjectBorrow(value_st);
 
     assert(ENABLE_SPECIALIZATION);
-    assert(_PyOpcode_Caches[CONTAINS_OP] == INLINE_CACHE_ENTRIES_COMPARE_OP);
+    assert(_PyOpcode_Caches[CONTAINS_OP] == INLINE_CACHE_ENTRIES_CONTAINS_OP);
     if (PyAnyDict_CheckExact(value)) {
         specialize(instr, CONTAINS_OP_DICT);
         return;

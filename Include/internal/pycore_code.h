@@ -11,6 +11,8 @@ extern "C" {
 #include "pycore_backoff.h"     // _Py_BackoffCounter
 #include "pycore_structs.h"     // _Py_CODEUNIT
 #include "pycore_tstate.h"      // _PyThreadStateImpl
+#include "pycore_pyatomic_ft_wrappers.h" // FT_ATOMIC_LOAD_UINT16_RELAXED
+#include "opcode_ids.h"           // SWITCH_OP
 
 
 #define _PyCode_CODE(CO) _Py_RVALUE((_Py_CODEUNIT *)(CO)->co_code_adaptive)
@@ -159,6 +161,36 @@ typedef struct {
 } _PyToBoolCache;
 
 #define INLINE_CACHE_ENTRIES_TO_BOOL CACHE_ENTRIES(_PyToBoolCache)
+
+typedef struct {
+    _Py_BackoffCounter counter;
+    uint16_t kind;
+} _PyUnaryNegativeCache;
+
+#define INLINE_CACHE_ENTRIES_UNARY_NEGATIVE CACHE_ENTRIES(_PyUnaryNegativeCache)
+
+enum _PyUnaryNegativeInplaceKind {
+    UNARY_NEGATIVE_INPLACE_FLOAT = 0,
+};
+
+/* TO_BOOL_SIZED: types whose truthiness is a size field at a fixed offset. */
+typedef struct {
+    PyTypeObject *type;
+    uint16_t offset;
+} _PyToBoolSizedDescr;
+
+enum _PyToBoolSizedKind {
+    TO_BOOL_SIZED_DICT = 0,
+    TO_BOOL_SIZED_FROZENDICT,
+    TO_BOOL_SIZED_TUPLE,
+    TO_BOOL_SIZED_BYTES,
+    TO_BOOL_SIZED_BYTEARRAY,
+    TO_BOOL_SIZED_SET,
+    TO_BOOL_SIZED_FROZENSET,
+    TO_BOOL_SIZED_NKINDS,
+};
+
+PyAPI_DATA(const _PyToBoolSizedDescr) _PyToBoolSized_Table[TO_BOOL_SIZED_NKINDS];
 
 typedef struct {
     _Py_BackoffCounter counter;
@@ -326,6 +358,7 @@ PyAPI_FUNC(void) _Py_Specialize_UnpackSequence(_PyStackRef seq, _Py_CODEUNIT *in
 PyAPI_FUNC(void) _Py_Specialize_ForIter(_PyStackRef iter, _PyStackRef null_or_index, _Py_CODEUNIT *instr, int oparg);
 PyAPI_FUNC(void) _Py_Specialize_Send(_PyStackRef receiver, _Py_CODEUNIT *instr);
 PyAPI_FUNC(void) _Py_Specialize_ToBool(_PyStackRef value, _Py_CODEUNIT *instr);
+PyAPI_FUNC(void) _Py_Specialize_UnaryNegative(_PyStackRef value, _Py_CODEUNIT *instr);
 PyAPI_FUNC(void) _Py_Specialize_ContainsOp(_PyStackRef value, _Py_CODEUNIT *instr);
 PyAPI_FUNC(void) _Py_GatherStats_GetIter(_PyStackRef iterable);
 PyAPI_FUNC(void) _Py_Specialize_CallFunctionEx(_PyStackRef func_st, _Py_CODEUNIT *instr);
@@ -516,6 +549,68 @@ typedef struct {
     PyTypeObject *lhs_type;
     PyTypeObject *rhs_type;
 } _PyBinaryOpSpecializationDescr;
+
+/* Kinds for BINARY_OP_INPLACE. Bit 0 selects the mutated operand
+   (0 = left, 1 = right); the kinds for one operator are consecutive. */
+enum _PyBinaryOpInplaceKind {
+    INPLACE_FLOAT_ADD_L = 0,
+    INPLACE_FLOAT_ADD_R,
+    INPLACE_FLOAT_SUB_L,
+    INPLACE_FLOAT_SUB_R,
+    INPLACE_FLOAT_MUL_L,
+    INPLACE_FLOAT_MUL_R,
+    INPLACE_FLOAT_TRUEDIV_L,
+    INPLACE_FLOAT_TRUEDIV_R,
+    INPLACE_INT_ADD_L,
+    INPLACE_INT_ADD_R,
+    INPLACE_INT_SUB_L,
+    INPLACE_INT_SUB_R,
+    INPLACE_INT_MUL_L,
+    INPLACE_INT_MUL_R,
+    INPLACE_NKINDS,
+};
+#define INPLACE_FIRST_INT_KIND INPLACE_INT_ADD_L
+
+/* SWITCH_OP: one generic specialized instruction shared by several
+   instruction families. Specializations marked `switch_op` in bytecodes.c have
+   no opcode of their own; the cases generator emits them as cases of SWITCH_OP
+   and numbers them (SWITCH_CASE_<NAME> in pycore_opcode_metadata.h). The case
+   number takes the place of the adaptive counter in the first cache entry, so the
+   instruction keeps the cache layout of its family. _PySwitchOp_Deopt[case] is
+   the generic instruction SWITCH_OP re-dispatches to when a guard fails. */
+/* SWITCH_OP keeps its case number in the high bits of the adaptive counter's value
+   field and a miss counter in the low bits, so that a specialization folded
+   into SWITCH_OP survives sporadic misses like an ordinary specialized
+   instruction does: a miss runs the generic instruction once and counts
+   down through ADVANCE_ADAPTIVE_COUNTER; when the misses run out, the
+   instruction goes back to its adaptive form and re-specializes on the
+   operands it has then. */
+#define SWITCH_OP_MISS_BITS 6
+#define SWITCH_OP_MISS_MASK ((1 << SWITCH_OP_MISS_BITS) - 1)
+#define SWITCH_OP_MISS_COOLDOWN ADAPTIVE_COOLDOWN_VALUE
+#define SWITCH_OP_CASE_SHIFT (BACKOFF_BITS + SWITCH_OP_MISS_BITS)
+#define SWITCH_OP_MAX_CASES (1 << (16 - SWITCH_OP_CASE_SHIFT))
+#define _PySwitchOp_Case(instr) ((instr)[1].cache >> SWITCH_OP_CASE_SHIFT)
+
+// Declared with their sizes in pycore_opcode_metadata.h.
+PyAPI_DATA(const uint8_t) _PyOpcode_Deopt[];
+PyAPI_DATA(const uint8_t) _PySwitchOp_Deopt[];
+
+/* The generic instruction of an instruction unit, like _PyOpcode_Deopt but
+   aware of SWITCH_OP, whose generic instruction depends on the case in its
+   cache. Instrumented opcodes and ENTER_EXECUTOR are returned unchanged. */
+static inline int
+_PyCode_BaseOpcode(const _Py_CODEUNIT *instr)
+{
+    int opcode = _PyOpcode_Deopt[instr->op.code];
+    if (opcode == SWITCH_OP) {
+        uint16_t cache = FT_ATOMIC_LOAD_UINT16_RELAXED(instr[1].cache);
+        opcode = _PySwitchOp_Deopt[cache >> SWITCH_OP_CASE_SHIFT];
+    }
+    return opcode;
+}
+#define _PySwitchOp_Counter(switch_case, backoff) \
+    MAKE_VALUE_AND_BACKOFF(((switch_case) << SWITCH_OP_MISS_BITS) | SWITCH_OP_MISS_COOLDOWN, (backoff))
 
 /* Comparison bit masks. */
 

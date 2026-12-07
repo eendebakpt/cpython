@@ -13,7 +13,7 @@ import builtins
 import _opcode
 from _opcode import stack_effect
 
-from _opcode_metadata import (_specializations, _specialized_opmap, opmap,  # noqa: F401
+from _opcode_metadata import (_specializations, _specialized_opmap, _switch_ops, opmap,  # noqa: F401
                               HAVE_ARGUMENT, MIN_INSTRUMENTED_OPCODE)  # noqa: F401
 EXTENDED_ARG = opmap['EXTENDED_ARG']
 
@@ -55,6 +55,10 @@ _cache_format = frozendict(
         index=1,
         module_keys_version=1,
         builtin_keys_version=1,
+    ),
+    UNARY_NEGATIVE=frozendict(
+        counter=1,
+        kind=1,
     ),
     BINARY_OP=frozendict(
         counter=1,

@@ -1849,6 +1849,29 @@
                 #endif  /* ENABLE_SPECIALIZATION */
             }
             /* Skip 2 cache entries */
+            // _MAYBE_MAKE_FUNCTION
+            {
+                if (PyStackRef_TYPE(callable) == &PyCode_Type) {
+                    PyObject *codeobj = PyStackRef_AsPyObjectBorrow(callable);
+                    _PyFrame_SetStackPointer(frame, stack_pointer);
+                    _PyFrame_StackPointerValidate(frame);
+                    PyFunctionObject *func_obj = (PyFunctionObject *)
+                    PyFunction_New(codeobj, GLOBALS());
+                    _PyFrame_StackPointerInvalidate(frame);
+                    if (func_obj == NULL) {
+                        JUMP_TO_LABEL(error);
+                    }
+                    _PyFunction_SetVersion(
+                                       func_obj, ((PyCodeObject *)codeobj)->co_version);
+                    _PyStackRef temp = callable;
+                    callable = PyStackRef_FromPyObjectSteal((PyObject *)func_obj);
+                    stack_pointer[-2 - oparg] = callable;
+                    assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                    _PyFrame_StackPointerValidate(frame);
+                    PyStackRef_CLOSE(temp);
+                    _PyFrame_StackPointerInvalidate(frame);
+                }
+            }
             // _MAYBE_EXPAND_METHOD
             {
                 if (PyStackRef_TYPE(callable) == &PyMethod_Type && PyStackRef_IsNull(self_or_null)) {
@@ -1895,6 +1918,9 @@
                     ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
                     if (new_frame == NULL) {
                         JUMP_TO_LABEL(error);
+                    }
+                    if (IS_AWAITED_CALL() && opcode != INSTRUMENTED_CALL) {
+                        MAYBE_START_LAZY_CORO(new_frame);
                     }
                     frame->return_offset = 4u ;
                     DISPATCH_INLINED(new_frame);
@@ -2972,6 +2998,13 @@
                 }
                 ex_frame = PyStackRef_Wrap(new_frame);
             }
+            // _MAYBE_LAZY_CORO
+            {
+                new_frame = ex_frame;
+                if (IS_AWAITED_CALL()) {
+                    MAYBE_START_LAZY_CORO(PyStackRef_Unwrap(new_frame));
+                }
+            }
             // _SAVE_RETURN_OFFSET
             {
                 #if TIER_ONE
@@ -2983,7 +3016,6 @@
             }
             // _PUSH_FRAME
             {
-                new_frame = ex_frame;
                 assert(!IS_PEP523_HOOKED(tstate));
                 _PyInterpreterFrame *temp = PyStackRef_Unwrap(new_frame);
                 _PyFrame_SetStackPointer(frame, stack_pointer);
@@ -3149,6 +3181,9 @@
                         ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
                         if (new_frame == NULL) {
                             JUMP_TO_LABEL(error);
+                        }
+                        if (IS_AWAITED_CALL()) {
+                            MAYBE_START_LAZY_CORO(new_frame);
                         }
                         assert( 2u == 1 + INLINE_CACHE_ENTRIES_CALL_FUNCTION_EX);
                         frame->return_offset = 2u ;
@@ -3465,6 +3500,9 @@
                     _PyFrame_StackPointerInvalidate(frame);
                     if (new_frame == NULL) {
                         JUMP_TO_LABEL(error);
+                    }
+                    if (IS_AWAITED_CALL() && opcode != INSTRUMENTED_CALL_KW) {
+                        MAYBE_START_LAZY_CORO(new_frame);
                     }
                     assert( 4u == 1 + INLINE_CACHE_ENTRIES_CALL_KW);
                     frame->return_offset = 4u ;
@@ -5198,7 +5236,8 @@
             sub_iter = stack_pointer[-4];
             PyObject *exc_value = PyStackRef_AsPyObjectBorrow(exc_value_st);
             #if !_Py_TAIL_CALL_INTERP
-            assert(throwflag);
+
+            assert(throwflag || frame->owner == FRAME_OWNED_BY_LAZY_CORO);
             #endif
             assert(exc_value && PyExceptionInstance_Check(exc_value));
             _PyFrame_SetStackPointer(frame, stack_pointer);
@@ -6183,7 +6222,7 @@
                 int og_oparg = (oparg & ~255) | executor->vm_data.oparg;
                 next_instr = this_instr;
                 if (_PyJit_EnterExecutorShouldStopTracing(og_opcode)) {
-                    if (_PyOpcode_Caches[_PyOpcode_Deopt[og_opcode]]) {
+                    if (_PyOpcode_Caches[_PyOpcode_Deopt[og_opcode]] && og_opcode != SWITCH_OP) {
                         PAUSE_ADAPTIVE_COUNTER(this_instr[1].counter);
                     }
                     opcode = og_opcode;
@@ -6201,7 +6240,7 @@
                 opcode = executor->vm_data.opcode;
                 oparg = (oparg & ~255) | executor->vm_data.oparg;
                 next_instr = this_instr;
-                if (_PyOpcode_Caches[_PyOpcode_Deopt[opcode]]) {
+                if (_PyOpcode_Caches[_PyOpcode_Deopt[opcode]] && opcode != SWITCH_OP) {
                     PAUSE_ADAPTIVE_COUNTER(this_instr[1].counter);
                 }
                 DISPATCH_GOTO();
@@ -6828,27 +6867,104 @@
             frame->instr_ptr = next_instr;
             next_instr += 1;
             INSTRUCTION_STATS(GET_AWAITABLE);
+            _PyStackRef *lazy_outcome;
+            _PyStackRef res;
+            _PyStackRef value;
             _PyStackRef iterable;
             _PyStackRef iter;
             _PyStackRef null;
             _PyStackRef none;
-            iterable = stack_pointer[-1];
-            _PyFrame_SetStackPointer(frame, stack_pointer);
-            _PyFrame_StackPointerValidate(frame);
-            PyObject *iter_o = _PyEval_GetAwaitable(PyStackRef_AsPyObjectBorrow(iterable), oparg);
-            _PyFrame_StackPointerInvalidate(frame);
-            stack_pointer += -1;
-            ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
-            _PyFrame_SetStackPointer(frame, stack_pointer);
-            _PyFrame_StackPointerValidate(frame);
-            PyStackRef_CLOSE(iterable);
-            _PyFrame_StackPointerInvalidate(frame);
-            if (iter_o == NULL) {
-                JUMP_TO_LABEL(error);
+            // _LAZY_CALL_OUTCOME
+            {
+                res = stack_pointer[-1];
+                lazy_outcome = &stack_pointer[-1 - ((oparg >> 2) & 1)];
+                if (oparg & GET_AWAITABLE_AWAITED_CALL) {
+                    _PyStackRef *slot = &stack_pointer[-2];
+                    assert(slot == lazy_outcome);
+                    (void)lazy_outcome;
+                    _PyStackRef outcome = *slot;
+                    if (PyStackRef_IsTaggedInt(outcome)) {
+                        *slot = PyStackRef_NULL;
+                        _PyFrame_SetStackPointer(frame, stack_pointer);
+                        _PyFrame_StackPointerValidate(frame);
+                        assert(_Py_GetBaseCodeUnit(_PyFrame_GetCode(frame),
+                               (int)(next_instr - _PyFrame_GetBytecode(frame))).op.code == SEND);
+                        _PyFrame_StackPointerInvalidate(frame);
+                        _Py_CODEUNIT *end_send = next_instr + 1 + INLINE_CACHE_ENTRIES_SEND + next_instr->op.arg;
+                        if (end_send->op.code != END_SEND) {
+                            assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                            _PyFrame_StackPointerValidate(frame);
+                            int err = monitor_stop_iteration(tstate, frame, end_send,
+                                PyStackRef_AsPyObjectBorrow(res));
+                            _PyFrame_StackPointerInvalidate(frame);
+                            if (err) {
+                                JUMP_TO_LABEL(error);
+                            }
+                        }
+                        _PyStackRef v = res;
+                        stack_pointer[-2] = v;
+                        stack_pointer -= 1;
+                        next_instr = end_send + 1;
+                        DISPATCH();
+                    }
+                    else if (!PyStackRef_IsNull(outcome)) {
+                        _PyInterpreterFrame *lazy_frame = PyStackRef_Unwrap(outcome);
+                        *slot = PyStackRef_NULL;
+                        _PyFrame_SetStackPointer(frame, stack_pointer);
+                        _PyFrame_StackPointerValidate(frame);
+                        PyGenObject *gen = _PyEval_MaterializeLazyCoro(tstate, lazy_frame);
+                        _PyFrame_StackPointerInvalidate(frame);
+                        _PyStackRef v = res;
+                        if (gen == NULL) {
+                            stack_pointer[-1] = PyStackRef_NULL;
+                            assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                            _PyFrame_StackPointerValidate(frame);
+                            frame = _PyEval_ThrowIntoLazyCoro(tstate, lazy_frame, v);
+                            _PyFrame_StackPointerInvalidate(frame);
+                            next_instr = frame->instr_ptr;
+                            LOAD_SP();
+                            JUMP_TO_LABEL(error);
+                        }
+                        stack_pointer[-2] = PyStackRef_FromPyObjectStealMortal((PyObject *)gen);
+                        stack_pointer[-1] = PyStackRef_NULL;
+                        stack_pointer[0] = v;
+                        stack_pointer += 1;
+                        next_instr += 1 + INLINE_CACHE_ENTRIES_SEND;
+                        DISPATCH();
+                    }
+                }
             }
-            iter = PyStackRef_FromPyObjectSteal(iter_o);
-            null = PyStackRef_NULL;
-            none = PyStackRef_None;
+            // _POP_LAZY_OUTCOME
+            {
+                assert(!(oparg & GET_AWAITABLE_AWAITED_CALL) ||
+                   PyStackRef_IsNull(lazy_outcome[0]));
+                (void)lazy_outcome;
+                value = res;
+            }
+            // _GET_AWAITABLE
+            {
+                iterable = value;
+                stack_pointer[-1 - ((oparg >> 2) & 1)] = iterable;
+                stack_pointer += -((oparg >> 2) & 1);
+                ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                _PyFrame_SetStackPointer(frame, stack_pointer);
+                _PyFrame_StackPointerValidate(frame);
+                PyObject *iter_o = _PyEval_GetAwaitable(PyStackRef_AsPyObjectBorrow(iterable),
+                    oparg & GET_AWAITABLE_WHERE_MASK);
+                _PyFrame_StackPointerInvalidate(frame);
+                stack_pointer += -1;
+                ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                _PyFrame_SetStackPointer(frame, stack_pointer);
+                _PyFrame_StackPointerValidate(frame);
+                PyStackRef_CLOSE(iterable);
+                _PyFrame_StackPointerInvalidate(frame);
+                if (iter_o == NULL) {
+                    JUMP_TO_LABEL(error);
+                }
+                iter = PyStackRef_FromPyObjectSteal(iter_o);
+                null = PyStackRef_NULL;
+                none = PyStackRef_None;
+            }
             stack_pointer[0] = iter;
             stack_pointer[1] = null;
             stack_pointer[2] = none;
@@ -7121,10 +7237,33 @@
             _PyStackRef *args;
             _PyStackRef res;
             /* Skip 3 cache entries */
+            // _MAYBE_MAKE_FUNCTION
+            {
+                callable = stack_pointer[-2 - oparg];
+                if (PyStackRef_TYPE(callable) == &PyCode_Type) {
+                    PyObject *codeobj = PyStackRef_AsPyObjectBorrow(callable);
+                    _PyFrame_SetStackPointer(frame, stack_pointer);
+                    _PyFrame_StackPointerValidate(frame);
+                    PyFunctionObject *func_obj = (PyFunctionObject *)
+                    PyFunction_New(codeobj, GLOBALS());
+                    _PyFrame_StackPointerInvalidate(frame);
+                    if (func_obj == NULL) {
+                        JUMP_TO_LABEL(error);
+                    }
+                    _PyFunction_SetVersion(
+                                       func_obj, ((PyCodeObject *)codeobj)->co_version);
+                    _PyStackRef temp = callable;
+                    callable = PyStackRef_FromPyObjectSteal((PyObject *)func_obj);
+                    stack_pointer[-2 - oparg] = callable;
+                    assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                    _PyFrame_StackPointerValidate(frame);
+                    PyStackRef_CLOSE(temp);
+                    _PyFrame_StackPointerInvalidate(frame);
+                }
+            }
             // _MAYBE_EXPAND_METHOD
             {
                 self_or_null = stack_pointer[-1 - oparg];
-                callable = stack_pointer[-2 - oparg];
                 if (PyStackRef_TYPE(callable) == &PyMethod_Type && PyStackRef_IsNull(self_or_null)) {
                     PyObject *callable_o = PyStackRef_AsPyObjectBorrow(callable);
                     PyObject *self = ((PyMethodObject *)callable_o)->im_self;
@@ -7199,6 +7338,9 @@
                     ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
                     if (new_frame == NULL) {
                         JUMP_TO_LABEL(error);
+                    }
+                    if (IS_AWAITED_CALL() && opcode != INSTRUMENTED_CALL) {
+                        MAYBE_START_LAZY_CORO(new_frame);
                     }
                     frame->return_offset = 4u ;
                     DISPATCH_INLINED(new_frame);
@@ -7367,6 +7509,9 @@
                         if (new_frame == NULL) {
                             JUMP_TO_LABEL(error);
                         }
+                        if (IS_AWAITED_CALL()) {
+                            MAYBE_START_LAZY_CORO(new_frame);
+                        }
                         assert( 2u == 1 + INLINE_CACHE_ENTRIES_CALL_FUNCTION_EX);
                         frame->return_offset = 2u ;
                         DISPATCH_INLINED(new_frame);
@@ -7518,6 +7663,9 @@
                     _PyFrame_StackPointerInvalidate(frame);
                     if (new_frame == NULL) {
                         JUMP_TO_LABEL(error);
+                    }
+                    if (IS_AWAITED_CALL() && opcode != INSTRUMENTED_CALL_KW) {
+                        MAYBE_START_LAZY_CORO(new_frame);
                     }
                     assert( 4u == 1 + INLINE_CACHE_ENTRIES_CALL_KW);
                     frame->return_offset = 4u ;
@@ -7740,6 +7888,7 @@
                 JUMP_TO_LABEL(error);
             }
             next_instr = this_instr;
+            assert(next_opcode != SWITCH_OP);
             if (_PyOpcode_Caches[next_opcode]) {
                 PAUSE_ADAPTIVE_COUNTER(next_instr[1].counter);
             }
@@ -7826,6 +7975,7 @@
                     DISPATCH();
                 }
             }
+            assert(original_opcode != SWITCH_OP);
             if (_PyOpcode_Caches[original_opcode]) {
                 _PyBinaryOpCache *cache = (_PyBinaryOpCache *)(next_instr+1);
                 PAUSE_ADAPTIVE_COUNTER(cache->counter);
@@ -8295,6 +8445,9 @@
             _PyStackRef val;
             _PyStackRef value;
             _PyStackRef retval;
+            // _CHECK_LAZY_CORO
+            {
+            }
             // _YIELD_VALUE_EVENT
             {
                 val = stack_pointer[-1];
@@ -8328,7 +8481,6 @@
                 retval = value;
                 assert(frame->owner != FRAME_OWNED_BY_INTERPRETER);
                 frame->instr_ptr++;
-                PyGenObject *gen = _PyGen_GetGeneratorFromFrame(frame);
                 assert(FRAME_SUSPENDED_YIELD_FROM == FRAME_SUSPENDED + 1);
                 assert(oparg == 0 || oparg == 1);
                 _PyStackRef temp = retval;
@@ -8337,29 +8489,41 @@
                 _PyFrame_SetStackPointer(frame, stack_pointer);
                 _PyFrame_StackPointerValidate(frame);
                 DTRACE_FUNCTION_RETURN();
-                tstate->exc_info = gen->gi_exc_state.previous_item;
-                gen->gi_exc_state.previous_item = NULL;
-                _Py_LeaveRecursiveCallPy(tstate);
-                _PyInterpreterFrame *gen_frame = frame;
-                _PyThreadState_UpdateLastProfiledFrame(tstate, gen_frame, gen_frame->previous);
-                frame = tstate->current_frame = frame->previous;
-                gen_frame->previous = NULL;
-                ((_PyThreadStateImpl *)tstate)->generator_return_kind = GENERATOR_YIELD;
-                FT_ATOMIC_STORE_INT8_RELEASE(gen->gi_frame_state, FRAME_SUSPENDED + oparg);
+                int offset = 1 + INLINE_CACHE_ENTRIES_SEND;
+                if (frame->owner == FRAME_OWNED_BY_LAZY_CORO) {
+                    assert(oparg == 1);
+                    frame = _PyEval_SuspendLazyCoro(tstate, frame);
+                    offset = 0;
+                }
+                else {
+                    PyGenObject *gen = _PyGen_GetGeneratorFromFrame(frame);
+                    tstate->exc_info = gen->gi_exc_state.previous_item;
+                    gen->gi_exc_state.previous_item = NULL;
+                    _Py_LeaveRecursiveCallPy(tstate);
+                    _PyInterpreterFrame *gen_frame = frame;
+                    _PyThreadState_UpdateLastProfiledFrame(tstate, gen_frame, gen_frame->previous);
+                    frame = tstate->current_frame = frame->previous;
+                    gen_frame->previous = NULL;
+                    ((_PyThreadStateImpl *)tstate)->generator_return_kind = GENERATOR_YIELD;
+                    FT_ATOMIC_STORE_INT8_RELEASE(gen->gi_frame_state, FRAME_SUSPENDED + oparg);
+                }
                 assert(INLINE_CACHE_ENTRIES_SEND == INLINE_CACHE_ENTRIES_FOR_ITER);
                 #if TIER_ONE && defined(Py_DEBUG)
                 if (!PyStackRef_IsNone(frame->f_executable)) {
                     Py_ssize_t i = frame->instr_ptr - _PyFrame_GetBytecode(frame);
                     assert(i >= 0 && i <= INT_MAX);
                     int opcode = _Py_GetBaseCodeUnit(_PyFrame_GetCode(frame), (int)i).op.code;
-                    assert(opcode == SEND || opcode == FOR_ITER);
+                    assert(offset == 0 ? opcode == GET_AWAITABLE
+                    : (opcode == SEND || opcode == FOR_ITER));
                 }
                 #endif
                 stack_pointer = _PyFrame_GetStackPointer(frame);
                 _PyFrame_StackPointerInvalidate(frame);
-                LOAD_IP(1 + INLINE_CACHE_ENTRIES_SEND);
+                LOAD_IP(offset);
                 value = temp;
-                LLTRACE_RESUME_FRAME();
+                if (offset != 0) {
+                    LLTRACE_RESUME_FRAME();
+                }
             }
             stack_pointer[0] = value;
             stack_pointer += 1;
@@ -11454,32 +11618,72 @@
             _PyStackRef res;
             assert(PyStackRef_FunctionCheck(frame->f_funcobj));
             PyFunctionObject *func = (PyFunctionObject *)PyStackRef_AsPyObjectBorrow(frame->f_funcobj);
-            _PyFrame_SetStackPointer(frame, stack_pointer);
-            _PyFrame_StackPointerValidate(frame);
-            PyGenObject *gen = (PyGenObject *)_Py_MakeCoro(func);
-            _PyFrame_StackPointerInvalidate(frame);
-            if (gen == NULL) {
-                JUMP_TO_LABEL(error);
+            _PyErr_StackItem *exc_info = NULL;
+            #if TIER_ONE
+            if (frame->lazy_coro == LAZY_CORO_REQUESTED) {
+                _PyFrame_SetStackPointer(frame, stack_pointer);
+                _PyFrame_StackPointerValidate(frame);
+                exc_info = (_PyErr_StackItem *)_PyThreadState_PushFrame(
+                    tstate, sizeof(_PyErr_StackItem) / sizeof(PyObject *));
+                _PyFrame_StackPointerInvalidate(frame);
+                if (exc_info == NULL) {
+                    assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                    _PyFrame_StackPointerValidate(frame);
+                    _PyErr_Clear(tstate);
+                    _PyFrame_StackPointerInvalidate(frame);
+                }
             }
-            assert(STACK_LEVEL() <= 2);
-            assert(stack_pointer == _PyFrame_GetStackPointer(frame));
-            _PyFrame_StackPointerValidate(frame);
-            _PyInterpreterFrame *gen_frame = &gen->gi_iframe;
-            frame->instr_ptr++;
-            _PyFrame_Copy(frame, gen_frame);
-            assert(frame->frame_obj == NULL);
-            gen->gi_frame_state = FRAME_CREATED;
-            gen_frame->owner = FRAME_OWNED_BY_GENERATOR;
-            _Py_LeaveRecursiveCallPy(tstate);
-            _PyInterpreterFrame *prev = frame->previous;
-            _PyThreadState_UpdateLastProfiledFrame(tstate, frame, prev);
-            _PyThreadState_PopFrame(tstate, frame);
-            frame = tstate->current_frame = prev;
-            LOAD_IP(frame->return_offset);
-            stack_pointer = _PyFrame_GetStackPointer(frame);
-            _PyFrame_StackPointerInvalidate(frame);
-            res = PyStackRef_FromPyObjectStealMortal((PyObject *)gen);
-            LLTRACE_RESUME_FRAME();
+            #endif
+            if (exc_info != NULL) {
+                exc_info->exc_value = NULL;
+                exc_info->previous_item = tstate->exc_info;
+                tstate->exc_info = exc_info;
+                frame->owner = FRAME_OWNED_BY_LAZY_CORO;
+                _PyInterpreterFrame *caller = frame->previous;
+                caller->instr_ptr += caller->return_offset;
+                caller->return_offset = 0;
+                _Py_CODEUNIT *send = caller->instr_ptr + 1;
+                if (send->op.code == INSTRUMENTED_LINE && !tstate->tracing) {
+                    _PyFrame_SetStackPointer(frame, stack_pointer);
+                    _PyFrame_StackPointerValidate(frame);
+                    int err = _Py_call_instrumentation_line(
+                        tstate, caller, send, caller->instr_ptr) < 0;
+                    _PyFrame_StackPointerInvalidate(frame);
+                    if (err) {
+                        JUMP_TO_LABEL(error);
+                    }
+                }
+                res = PyStackRef_None;
+            }
+            else {
+                frame->lazy_coro = 0;
+                _PyFrame_SetStackPointer(frame, stack_pointer);
+                _PyFrame_StackPointerValidate(frame);
+                PyGenObject *gen = (PyGenObject *)_Py_MakeCoro(func);
+                _PyFrame_StackPointerInvalidate(frame);
+                if (gen == NULL) {
+                    JUMP_TO_LABEL(error);
+                }
+                assert(STACK_LEVEL() <= 2);
+                assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                _PyFrame_StackPointerValidate(frame);
+                _PyInterpreterFrame *gen_frame = &gen->gi_iframe;
+                frame->instr_ptr++;
+                _PyFrame_Copy(frame, gen_frame);
+                assert(frame->frame_obj == NULL);
+                gen->gi_frame_state = FRAME_CREATED;
+                gen_frame->owner = FRAME_OWNED_BY_GENERATOR;
+                _Py_LeaveRecursiveCallPy(tstate);
+                _PyInterpreterFrame *prev = frame->previous;
+                _PyThreadState_UpdateLastProfiledFrame(tstate, frame, prev);
+                _PyThreadState_PopFrame(tstate, frame);
+                frame = tstate->current_frame = prev;
+                LOAD_IP(frame->return_offset);
+                stack_pointer = _PyFrame_GetStackPointer(frame);
+                _PyFrame_StackPointerInvalidate(frame);
+                res = PyStackRef_FromPyObjectStealMortal((PyObject *)gen);
+                LLTRACE_RESUME_FRAME();
+            }
             stack_pointer[0] = res;
             stack_pointer += 1;
             ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
@@ -12817,6 +13021,1847 @@
             DISPATCH();
         }
 
+        TARGET(SWITCH_OP) {
+            #if _Py_TAIL_CALL_INTERP
+            int opcode = SWITCH_OP;
+            (void)(opcode);
+            #endif
+            _Py_CODEUNIT* const this_instr = next_instr;
+            (void)this_instr;
+            frame->instr_ptr = next_instr;
+            next_instr += 3;
+            INSTRUCTION_STATS(SWITCH_OP);
+            #ifdef Py_GIL_DISABLED
+            uint16_t switch_case = _Py_atomic_load_uint16_relaxed(&this_instr[1].cache) >> SWITCH_OP_CASE_SHIFT;
+            _Py_atomic_fence_acquire();
+            if (_Py_atomic_load_uint8_relaxed(&this_instr->op.code) != SWITCH_OP) {
+                // Another thread deoptimized this instruction between the dispatch
+                // and the read of the case: the counter no longer holds a case.
+                opcode = _Py_atomic_load_uint8_relaxed(&this_instr->op.code);
+                next_instr = this_instr;
+                DISPATCH_GOTO();
+            }
+            #else
+            uint16_t switch_case = read_u16(&this_instr[1].cache) >> SWITCH_OP_CASE_SHIFT;
+            #endif
+            assert(switch_case < SWITCH_OP_NCASES);
+            switch (switch_case) {
+                case SWITCH_CASE_BINARY_OP_FLOOR_DIVIDE_INT: {
+                    // The instruction is as long as its family's generic instruction.
+                    next_instr = this_instr + 1 + INLINE_CACHE_ENTRIES_BINARY_OP;
+                    SWITCH_CASE_STATS(SWITCH_CASE_BINARY_OP_FLOOR_DIVIDE_INT);
+                    static_assert(INLINE_CACHE_ENTRIES_BINARY_OP == 5, "incorrect cache size");
+                    _PyStackRef value;
+                    _PyStackRef left;
+                    _PyStackRef right;
+                    _PyStackRef res;
+                    _PyStackRef l;
+                    _PyStackRef r;
+                    // _GUARD_TOS_INT
+                    {
+                        value = stack_pointer[-1];
+                        PyObject *value_o = PyStackRef_AsPyObjectBorrow(value);
+                        if (!_PyLong_CheckExactAndCompact(value_o)) {
+                            SWITCH_OP_DEOPT(BINARY_OP);
+                        }
+                    }
+                    // _GUARD_NOS_INT
+                    {
+                        left = stack_pointer[-2];
+                        PyObject *left_o = PyStackRef_AsPyObjectBorrow(left);
+                        if (!_PyLong_CheckExactAndCompact(left_o)) {
+                            SWITCH_OP_DEOPT(BINARY_OP);
+                        }
+                    }
+                    /* Skip 5 cache entries */
+                    // _BINARY_OP_FLOOR_DIVIDE_INT
+                    {
+                        right = value;
+                        PyObject *left_o = PyStackRef_AsPyObjectBorrow(left);
+                        PyObject *right_o = PyStackRef_AsPyObjectBorrow(right);
+                        assert(PyLong_CheckExact(left_o));
+                        assert(PyLong_CheckExact(right_o));
+                        if (!_PyLong_BothAreCompact((PyLongObject *)left_o, (PyLongObject *)right_o)) {
+                            SWITCH_OP_DEOPT(BINARY_OP);
+                        }
+                        Py_ssize_t a = _PyLong_CompactValue((PyLongObject *)left_o);
+                        Py_ssize_t b = _PyLong_CompactValue((PyLongObject *)right_o);
+                        if (b == 0) {
+                            SWITCH_OP_DEOPT(BINARY_OP);
+                        }
+                        Py_ssize_t q = a / b;
+                        if ((a % b != 0) && ((a < 0) != (b < 0))) {
+                            q--;
+                        }
+                        STAT_INC(BINARY_OP, hit);
+                        PyObject *res_o = PyLong_FromSsize_t(q);
+                        if (res_o == NULL) {
+                            JUMP_TO_LABEL(error);
+                        }
+                        res = PyStackRef_FromPyObjectSteal(res_o);
+                        l = left;
+                        r = right;
+                    }
+                    // _POP_TOP_INT
+                    {
+                        value = r;
+                        assert(PyLong_CheckExact(PyStackRef_AsPyObjectBorrow(value)));
+                        PyStackRef_CLOSE_SPECIALIZED(value, _PyLong_ExactDealloc);
+                    }
+                    // _POP_TOP_INT
+                    {
+                        value = l;
+                        assert(PyLong_CheckExact(PyStackRef_AsPyObjectBorrow(value)));
+                        PyStackRef_CLOSE_SPECIALIZED(value, _PyLong_ExactDealloc);
+                    }
+                    stack_pointer[-2] = res;
+                    stack_pointer += -1;
+                    ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                    DISPATCH();
+                }
+                case SWITCH_CASE_BINARY_OP_INPLACE: {
+                    // The instruction is as long as its family's generic instruction.
+                    next_instr = this_instr + 1 + INLINE_CACHE_ENTRIES_BINARY_OP;
+                    SWITCH_CASE_STATS(SWITCH_CASE_BINARY_OP_INPLACE);
+                    static_assert(INLINE_CACHE_ENTRIES_BINARY_OP == 5, "incorrect cache size");
+                    _PyStackRef left;
+                    _PyStackRef right;
+                    _PyStackRef res;
+                    /* Skip 1 cache entry */
+                    // _GUARD_BINARY_OP_INPLACE
+                    {
+                        right = stack_pointer[-1];
+                        left = stack_pointer[-2];
+                        uint16_t kind = read_u16(&this_instr[2].cache);
+                        _PyStackRef target = (kind & 1) ? right : left;
+                        if (!PyStackRef_RefcountOnObject(target)) {
+                            SWITCH_OP_DEOPT(BINARY_OP);
+                        }
+                        PyObject *left_o = PyStackRef_AsPyObjectBorrow(left);
+                        PyObject *right_o = PyStackRef_AsPyObjectBorrow(right);
+                        if (kind < INPLACE_FIRST_INT_KIND) {
+                            if (!PyFloat_CheckExact(left_o)) {
+                                SWITCH_OP_DEOPT(BINARY_OP);
+                            }
+                            if (!PyFloat_CheckExact(right_o)) {
+                                SWITCH_OP_DEOPT(BINARY_OP);
+                            }
+                        }
+                        else {
+                            if (!_PyLong_CheckExactAndCompact(left_o)) {
+                                SWITCH_OP_DEOPT(BINARY_OP);
+                            }
+                            if (!_PyLong_CheckExactAndCompact(right_o)) {
+                                SWITCH_OP_DEOPT(BINARY_OP);
+                            }
+                        }
+                        if (!BINARY_OP_INPLACE_IS_UNIQUE(PyStackRef_AsPyObjectBorrow(target))) {
+                            SWITCH_OP_DEOPT(BINARY_OP);
+                        }
+                    }
+                    /* Skip -1 cache entry */
+                    // _BINARY_OP_INPLACE
+                    {
+                        uint16_t kind = read_u16(&this_instr[2].cache);
+                        _PyStackRef target;
+                        int inplace_ok = 1;
+                        int zero_division = 0;
+                        BINARY_OP_INPLACE_SWITCH(kind, left, right, target, inplace_ok, zero_division);
+                        if (!inplace_ok) {
+                            SWITCH_OP_DEOPT(BINARY_OP);
+                        }
+                        if (zero_division) {
+                            _PyFrame_SetStackPointer(frame, stack_pointer);
+                            _PyFrame_StackPointerValidate(frame);
+                            PyErr_SetString(PyExc_ZeroDivisionError, "division by zero");
+                            _PyFrame_StackPointerInvalidate(frame);
+                            JUMP_TO_LABEL(error);
+                        }
+                        STAT_INC(BINARY_OP, hit);
+                        res = target;
+                    }
+                    /* Skip 3 cache entries */
+                    stack_pointer[-2] = res;
+                    stack_pointer += -1;
+                    ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                    DISPATCH();
+                }
+                case SWITCH_CASE_BINARY_OP_LSHIFT_INT: {
+                    // The instruction is as long as its family's generic instruction.
+                    next_instr = this_instr + 1 + INLINE_CACHE_ENTRIES_BINARY_OP;
+                    SWITCH_CASE_STATS(SWITCH_CASE_BINARY_OP_LSHIFT_INT);
+                    static_assert(INLINE_CACHE_ENTRIES_BINARY_OP == 5, "incorrect cache size");
+                    _PyStackRef value;
+                    _PyStackRef left;
+                    _PyStackRef right;
+                    _PyStackRef res;
+                    _PyStackRef l;
+                    _PyStackRef r;
+                    // _GUARD_TOS_INT
+                    {
+                        value = stack_pointer[-1];
+                        PyObject *value_o = PyStackRef_AsPyObjectBorrow(value);
+                        if (!_PyLong_CheckExactAndCompact(value_o)) {
+                            SWITCH_OP_DEOPT(BINARY_OP);
+                        }
+                    }
+                    // _GUARD_NOS_INT
+                    {
+                        left = stack_pointer[-2];
+                        PyObject *left_o = PyStackRef_AsPyObjectBorrow(left);
+                        if (!_PyLong_CheckExactAndCompact(left_o)) {
+                            SWITCH_OP_DEOPT(BINARY_OP);
+                        }
+                    }
+                    /* Skip 5 cache entries */
+                    // _BINARY_OP_LSHIFT_INT
+                    {
+                        right = value;
+                        PyObject *left_o = PyStackRef_AsPyObjectBorrow(left);
+                        PyObject *right_o = PyStackRef_AsPyObjectBorrow(right);
+                        assert(PyLong_CheckExact(left_o));
+                        assert(PyLong_CheckExact(right_o));
+                        if (!_PyLong_BothAreCompact((PyLongObject *)left_o, (PyLongObject *)right_o)) {
+                            SWITCH_OP_DEOPT(BINARY_OP);
+                        }
+                        Py_ssize_t a = _PyLong_CompactValue((PyLongObject *)left_o);
+                        Py_ssize_t b = _PyLong_CompactValue((PyLongObject *)right_o);
+                        if ((size_t)b > 32 || sizeof(Py_ssize_t) < 8) {
+                            SWITCH_OP_DEOPT(BINARY_OP);
+                        }
+                        STAT_INC(BINARY_OP, hit);
+                        PyObject *res_o = PyLong_FromSsize_t(a * ((Py_ssize_t)1 << b));
+                        if (res_o == NULL) {
+                            JUMP_TO_LABEL(error);
+                        }
+                        res = PyStackRef_FromPyObjectSteal(res_o);
+                        l = left;
+                        r = right;
+                    }
+                    // _POP_TOP_INT
+                    {
+                        value = r;
+                        assert(PyLong_CheckExact(PyStackRef_AsPyObjectBorrow(value)));
+                        PyStackRef_CLOSE_SPECIALIZED(value, _PyLong_ExactDealloc);
+                    }
+                    // _POP_TOP_INT
+                    {
+                        value = l;
+                        assert(PyLong_CheckExact(PyStackRef_AsPyObjectBorrow(value)));
+                        PyStackRef_CLOSE_SPECIALIZED(value, _PyLong_ExactDealloc);
+                    }
+                    stack_pointer[-2] = res;
+                    stack_pointer += -1;
+                    ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                    DISPATCH();
+                }
+                case SWITCH_CASE_BINARY_OP_REMAINDER_INT: {
+                    // The instruction is as long as its family's generic instruction.
+                    next_instr = this_instr + 1 + INLINE_CACHE_ENTRIES_BINARY_OP;
+                    SWITCH_CASE_STATS(SWITCH_CASE_BINARY_OP_REMAINDER_INT);
+                    static_assert(INLINE_CACHE_ENTRIES_BINARY_OP == 5, "incorrect cache size");
+                    _PyStackRef value;
+                    _PyStackRef left;
+                    _PyStackRef right;
+                    _PyStackRef res;
+                    _PyStackRef l;
+                    _PyStackRef r;
+                    // _GUARD_TOS_INT
+                    {
+                        value = stack_pointer[-1];
+                        PyObject *value_o = PyStackRef_AsPyObjectBorrow(value);
+                        if (!_PyLong_CheckExactAndCompact(value_o)) {
+                            SWITCH_OP_DEOPT(BINARY_OP);
+                        }
+                    }
+                    // _GUARD_NOS_INT
+                    {
+                        left = stack_pointer[-2];
+                        PyObject *left_o = PyStackRef_AsPyObjectBorrow(left);
+                        if (!_PyLong_CheckExactAndCompact(left_o)) {
+                            SWITCH_OP_DEOPT(BINARY_OP);
+                        }
+                    }
+                    /* Skip 5 cache entries */
+                    // _BINARY_OP_REMAINDER_INT
+                    {
+                        right = value;
+                        PyObject *left_o = PyStackRef_AsPyObjectBorrow(left);
+                        PyObject *right_o = PyStackRef_AsPyObjectBorrow(right);
+                        assert(PyLong_CheckExact(left_o));
+                        assert(PyLong_CheckExact(right_o));
+                        if (!_PyLong_BothAreCompact((PyLongObject *)left_o, (PyLongObject *)right_o)) {
+                            SWITCH_OP_DEOPT(BINARY_OP);
+                        }
+                        Py_ssize_t a = _PyLong_CompactValue((PyLongObject *)left_o);
+                        Py_ssize_t b = _PyLong_CompactValue((PyLongObject *)right_o);
+                        if (b == 0) {
+                            SWITCH_OP_DEOPT(BINARY_OP);
+                        }
+                        Py_ssize_t m = a % b;
+                        if (m != 0 && ((m < 0) != (b < 0))) {
+                            m += b;
+                        }
+                        STAT_INC(BINARY_OP, hit);
+                        PyObject *res_o = PyLong_FromSsize_t(m);
+                        if (res_o == NULL) {
+                            JUMP_TO_LABEL(error);
+                        }
+                        res = PyStackRef_FromPyObjectSteal(res_o);
+                        l = left;
+                        r = right;
+                    }
+                    // _POP_TOP_INT
+                    {
+                        value = r;
+                        assert(PyLong_CheckExact(PyStackRef_AsPyObjectBorrow(value)));
+                        PyStackRef_CLOSE_SPECIALIZED(value, _PyLong_ExactDealloc);
+                    }
+                    // _POP_TOP_INT
+                    {
+                        value = l;
+                        assert(PyLong_CheckExact(PyStackRef_AsPyObjectBorrow(value)));
+                        PyStackRef_CLOSE_SPECIALIZED(value, _PyLong_ExactDealloc);
+                    }
+                    stack_pointer[-2] = res;
+                    stack_pointer += -1;
+                    ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                    DISPATCH();
+                }
+                case SWITCH_CASE_BINARY_OP_RSHIFT_INT: {
+                    // The instruction is as long as its family's generic instruction.
+                    next_instr = this_instr + 1 + INLINE_CACHE_ENTRIES_BINARY_OP;
+                    SWITCH_CASE_STATS(SWITCH_CASE_BINARY_OP_RSHIFT_INT);
+                    static_assert(INLINE_CACHE_ENTRIES_BINARY_OP == 5, "incorrect cache size");
+                    _PyStackRef value;
+                    _PyStackRef left;
+                    _PyStackRef right;
+                    _PyStackRef res;
+                    _PyStackRef l;
+                    _PyStackRef r;
+                    // _GUARD_TOS_INT
+                    {
+                        value = stack_pointer[-1];
+                        PyObject *value_o = PyStackRef_AsPyObjectBorrow(value);
+                        if (!_PyLong_CheckExactAndCompact(value_o)) {
+                            SWITCH_OP_DEOPT(BINARY_OP);
+                        }
+                    }
+                    // _GUARD_NOS_INT
+                    {
+                        left = stack_pointer[-2];
+                        PyObject *left_o = PyStackRef_AsPyObjectBorrow(left);
+                        if (!_PyLong_CheckExactAndCompact(left_o)) {
+                            SWITCH_OP_DEOPT(BINARY_OP);
+                        }
+                    }
+                    /* Skip 5 cache entries */
+                    // _BINARY_OP_RSHIFT_INT
+                    {
+                        right = value;
+                        PyObject *left_o = PyStackRef_AsPyObjectBorrow(left);
+                        PyObject *right_o = PyStackRef_AsPyObjectBorrow(right);
+                        assert(PyLong_CheckExact(left_o));
+                        assert(PyLong_CheckExact(right_o));
+                        if (!_PyLong_BothAreCompact((PyLongObject *)left_o, (PyLongObject *)right_o)) {
+                            SWITCH_OP_DEOPT(BINARY_OP);
+                        }
+                        Py_ssize_t a = _PyLong_CompactValue((PyLongObject *)left_o);
+                        Py_ssize_t b = _PyLong_CompactValue((PyLongObject *)right_o);
+                        if (b < 0) {
+                            SWITCH_OP_DEOPT(BINARY_OP);
+                        }
+                        Py_ssize_t shifted;
+                        if (b >= (Py_ssize_t)(8 * sizeof(Py_ssize_t) - 1)) {
+                            shifted = a < 0 ? -1 : 0;
+                        }
+                        else {
+                            _PyFrame_SetStackPointer(frame, stack_pointer);
+                            _PyFrame_StackPointerValidate(frame);
+                            shifted = Py_ARITHMETIC_RIGHT_SHIFT(Py_ssize_t, a, b);
+                            _PyFrame_StackPointerInvalidate(frame);
+                        }
+                        STAT_INC(BINARY_OP, hit);
+                        PyObject *res_o = PyLong_FromSsize_t(shifted);
+                        if (res_o == NULL) {
+                            JUMP_TO_LABEL(error);
+                        }
+                        res = PyStackRef_FromPyObjectSteal(res_o);
+                        l = left;
+                        r = right;
+                    }
+                    // _POP_TOP_INT
+                    {
+                        value = r;
+                        assert(PyLong_CheckExact(PyStackRef_AsPyObjectBorrow(value)));
+                        PyStackRef_CLOSE_SPECIALIZED(value, _PyLong_ExactDealloc);
+                    }
+                    // _POP_TOP_INT
+                    {
+                        value = l;
+                        assert(PyLong_CheckExact(PyStackRef_AsPyObjectBorrow(value)));
+                        PyStackRef_CLOSE_SPECIALIZED(value, _PyLong_ExactDealloc);
+                    }
+                    stack_pointer[-2] = res;
+                    stack_pointer += -1;
+                    ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                    DISPATCH();
+                }
+                case SWITCH_CASE_BINARY_OP_SUBSCR_BYTEARRAY_INT: {
+                    // The instruction is as long as its family's generic instruction.
+                    next_instr = this_instr + 1 + INLINE_CACHE_ENTRIES_BINARY_OP;
+                    SWITCH_CASE_STATS(SWITCH_CASE_BINARY_OP_SUBSCR_BYTEARRAY_INT);
+                    static_assert(INLINE_CACHE_ENTRIES_BINARY_OP == 5, "incorrect cache size");
+                    _PyStackRef value;
+                    _PyStackRef nos;
+                    _PyStackRef ba_st;
+                    _PyStackRef sub_st;
+                    _PyStackRef res;
+                    _PyStackRef b;
+                    _PyStackRef i;
+                    // _GUARD_TOS_INT
+                    {
+                        value = stack_pointer[-1];
+                        PyObject *value_o = PyStackRef_AsPyObjectBorrow(value);
+                        if (!_PyLong_CheckExactAndCompact(value_o)) {
+                            SWITCH_OP_DEOPT(BINARY_OP);
+                        }
+                    }
+                    // _GUARD_NOS_BYTEARRAY
+                    {
+                        nos = stack_pointer[-2];
+                        PyObject *o = PyStackRef_AsPyObjectBorrow(nos);
+                        if (!PyByteArray_CheckExact(o)) {
+                            SWITCH_OP_DEOPT(BINARY_OP);
+                        }
+                    }
+                    /* Skip 5 cache entries */
+                    // _BINARY_OP_SUBSCR_BYTEARRAY_INT
+                    {
+                        sub_st = value;
+                        ba_st = nos;
+                        PyObject *sub = PyStackRef_AsPyObjectBorrow(sub_st);
+                        PyObject *ba = PyStackRef_AsPyObjectBorrow(ba_st);
+                        assert(PyLong_CheckExact(sub));
+                        assert(PyByteArray_CheckExact(ba));
+                        if (!_PyLong_IsNonNegativeCompact((PyLongObject*)sub)) {
+                            SWITCH_OP_DEOPT(BINARY_OP);
+                        }
+                        Py_ssize_t index = ((PyLongObject*)sub)->long_value.ob_digit[0];
+                        if (PyByteArray_GET_SIZE(ba) <= index) {
+                            SWITCH_OP_DEOPT(BINARY_OP);
+                        }
+                        STAT_INC(BINARY_OP, hit);
+                        PyObject *res_o = _PyLong_FromUnsignedChar((unsigned char)PyByteArray_AS_STRING(ba)[index]);
+                        b = ba_st;
+                        i = sub_st;
+                        res = PyStackRef_FromPyObjectBorrow(res_o);
+                    }
+                    // _POP_TOP_INT
+                    {
+                        value = i;
+                        assert(PyLong_CheckExact(PyStackRef_AsPyObjectBorrow(value)));
+                        PyStackRef_CLOSE_SPECIALIZED(value, _PyLong_ExactDealloc);
+                    }
+                    // _POP_TOP
+                    {
+                        value = b;
+                        stack_pointer[-2] = res;
+                        stack_pointer += -1;
+                        ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                        _PyFrame_SetStackPointer(frame, stack_pointer);
+                        _PyFrame_StackPointerValidate(frame);
+                        PyStackRef_XCLOSE(value);
+                        _PyFrame_StackPointerInvalidate(frame);
+                    }
+                    DISPATCH();
+                }
+                case SWITCH_CASE_BINARY_OP_SUBSCR_BYTES_INT: {
+                    // The instruction is as long as its family's generic instruction.
+                    next_instr = this_instr + 1 + INLINE_CACHE_ENTRIES_BINARY_OP;
+                    SWITCH_CASE_STATS(SWITCH_CASE_BINARY_OP_SUBSCR_BYTES_INT);
+                    static_assert(INLINE_CACHE_ENTRIES_BINARY_OP == 5, "incorrect cache size");
+                    _PyStackRef value;
+                    _PyStackRef nos;
+                    _PyStackRef bytes_st;
+                    _PyStackRef sub_st;
+                    _PyStackRef res;
+                    _PyStackRef b;
+                    _PyStackRef i;
+                    // _GUARD_TOS_INT
+                    {
+                        value = stack_pointer[-1];
+                        PyObject *value_o = PyStackRef_AsPyObjectBorrow(value);
+                        if (!_PyLong_CheckExactAndCompact(value_o)) {
+                            SWITCH_OP_DEOPT(BINARY_OP);
+                        }
+                    }
+                    // _GUARD_NOS_BYTES
+                    {
+                        nos = stack_pointer[-2];
+                        PyObject *o = PyStackRef_AsPyObjectBorrow(nos);
+                        if (!PyBytes_CheckExact(o)) {
+                            SWITCH_OP_DEOPT(BINARY_OP);
+                        }
+                    }
+                    /* Skip 5 cache entries */
+                    // _BINARY_OP_SUBSCR_BYTES_INT
+                    {
+                        sub_st = value;
+                        bytes_st = nos;
+                        PyObject *sub = PyStackRef_AsPyObjectBorrow(sub_st);
+                        PyObject *bytes = PyStackRef_AsPyObjectBorrow(bytes_st);
+                        assert(PyLong_CheckExact(sub));
+                        assert(PyBytes_CheckExact(bytes));
+                        if (!_PyLong_IsNonNegativeCompact((PyLongObject*)sub)) {
+                            SWITCH_OP_DEOPT(BINARY_OP);
+                        }
+                        Py_ssize_t index = ((PyLongObject*)sub)->long_value.ob_digit[0];
+                        if (PyBytes_GET_SIZE(bytes) <= index) {
+                            SWITCH_OP_DEOPT(BINARY_OP);
+                        }
+                        STAT_INC(BINARY_OP, hit);
+                        PyObject *res_o = _PyLong_FromUnsignedChar((unsigned char)PyBytes_AS_STRING(bytes)[index]);
+                        b = bytes_st;
+                        i = sub_st;
+                        res = PyStackRef_FromPyObjectBorrow(res_o);
+                    }
+                    // _POP_TOP_INT
+                    {
+                        value = i;
+                        assert(PyLong_CheckExact(PyStackRef_AsPyObjectBorrow(value)));
+                        PyStackRef_CLOSE_SPECIALIZED(value, _PyLong_ExactDealloc);
+                    }
+                    // _POP_TOP
+                    {
+                        value = b;
+                        stack_pointer[-2] = res;
+                        stack_pointer += -1;
+                        ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                        _PyFrame_SetStackPointer(frame, stack_pointer);
+                        _PyFrame_StackPointerValidate(frame);
+                        PyStackRef_XCLOSE(value);
+                        _PyFrame_StackPointerInvalidate(frame);
+                    }
+                    DISPATCH();
+                }
+                case SWITCH_CASE_BINARY_OP_TRUEDIV_FLOAT: {
+                    // The instruction is as long as its family's generic instruction.
+                    next_instr = this_instr + 1 + INLINE_CACHE_ENTRIES_BINARY_OP;
+                    SWITCH_CASE_STATS(SWITCH_CASE_BINARY_OP_TRUEDIV_FLOAT);
+                    static_assert(INLINE_CACHE_ENTRIES_BINARY_OP == 5, "incorrect cache size");
+                    _PyStackRef value;
+                    _PyStackRef left;
+                    _PyStackRef right;
+                    _PyStackRef res;
+                    _PyStackRef l;
+                    _PyStackRef r;
+                    // _GUARD_TOS_FLOAT
+                    {
+                        value = stack_pointer[-1];
+                        PyObject *value_o = PyStackRef_AsPyObjectBorrow(value);
+                        if (!PyFloat_CheckExact(value_o)) {
+                            SWITCH_OP_DEOPT(BINARY_OP);
+                        }
+                    }
+                    // _GUARD_NOS_FLOAT
+                    {
+                        left = stack_pointer[-2];
+                        PyObject *left_o = PyStackRef_AsPyObjectBorrow(left);
+                        if (!PyFloat_CheckExact(left_o)) {
+                            SWITCH_OP_DEOPT(BINARY_OP);
+                        }
+                    }
+                    /* Skip 5 cache entries */
+                    // _BINARY_OP_TRUEDIV_FLOAT
+                    {
+                        right = value;
+                        PyObject *left_o = PyStackRef_AsPyObjectBorrow(left);
+                        PyObject *right_o = PyStackRef_AsPyObjectBorrow(right);
+                        assert(PyFloat_CheckExact(left_o));
+                        assert(PyFloat_CheckExact(right_o));
+                        STAT_INC(BINARY_OP, hit);
+                        double divisor = ((PyFloatObject *)right_o)->ob_fval;
+                        if (divisor == 0.0) {
+                            _PyFrame_SetStackPointer(frame, stack_pointer);
+                            _PyFrame_StackPointerValidate(frame);
+                            PyErr_SetString(PyExc_ZeroDivisionError,
+                                "float division by zero");
+                            _PyFrame_StackPointerInvalidate(frame);
+                            JUMP_TO_LABEL(error);
+                        }
+                        double dres = ((PyFloatObject *)left_o)->ob_fval / divisor;
+                        PyObject *d = PyFloat_FromDouble(dres);
+                        if (d == NULL) {
+                            JUMP_TO_LABEL(error);
+                        }
+                        res = PyStackRef_FromPyObjectSteal(d);
+                        l = left;
+                        r = right;
+                    }
+                    // _POP_TOP_FLOAT
+                    {
+                        value = r;
+                        assert(PyFloat_CheckExact(PyStackRef_AsPyObjectBorrow(value)));
+                        PyStackRef_CLOSE_SPECIALIZED(value, _PyFloat_ExactDealloc);
+                    }
+                    // _POP_TOP_FLOAT
+                    {
+                        value = l;
+                        assert(PyFloat_CheckExact(PyStackRef_AsPyObjectBorrow(value)));
+                        PyStackRef_CLOSE_SPECIALIZED(value, _PyFloat_ExactDealloc);
+                    }
+                    stack_pointer[-2] = res;
+                    stack_pointer += -1;
+                    ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                    DISPATCH();
+                }
+                case SWITCH_CASE_CALL_BOUND_METHOD_EXACT_ARGS_AWAITED: {
+                    // The instruction is as long as its family's generic instruction.
+                    next_instr = this_instr + 1 + INLINE_CACHE_ENTRIES_CALL;
+                    SWITCH_CASE_STATS(SWITCH_CASE_CALL_BOUND_METHOD_EXACT_ARGS_AWAITED);
+                    static_assert(INLINE_CACHE_ENTRIES_CALL == 3, "incorrect cache size");
+                    _PyStackRef callable;
+                    _PyStackRef null;
+                    _PyStackRef self_or_null;
+                    _PyStackRef *args;
+                    _PyStackRef new_frame;
+                    /* Skip 1 cache entry */
+                    // _CHECK_PEP_523
+                    {
+                        if (IS_PEP523_HOOKED(tstate)) {
+                            SWITCH_OP_DEOPT(CALL);
+                        }
+                    }
+                    // _CHECK_CALL_BOUND_METHOD_EXACT_ARGS
+                    {
+                        null = stack_pointer[-1 - oparg];
+                        callable = stack_pointer[-2 - oparg];
+                        if (!PyStackRef_IsNull(null)) {
+                            SWITCH_OP_DEOPT(CALL);
+                        }
+                        if (Py_TYPE(PyStackRef_AsPyObjectBorrow(callable)) != &PyMethod_Type) {
+                            SWITCH_OP_DEOPT(CALL);
+                        }
+                    }
+                    // _INIT_CALL_BOUND_METHOD_EXACT_ARGS
+                    {
+                        self_or_null = null;
+                        assert(PyStackRef_IsNull(self_or_null));
+                        PyObject *callable_o = PyStackRef_AsPyObjectBorrow(callable);
+                        STAT_INC(CALL, hit);
+                        self_or_null = PyStackRef_FromPyObjectNew(((PyMethodObject *)callable_o)->im_self);
+                        _PyStackRef temp = callable;
+                        callable = PyStackRef_FromPyObjectNew(((PyMethodObject *)callable_o)->im_func);
+                        stack_pointer[-2 - oparg] = callable;
+                        stack_pointer[-1 - oparg] = self_or_null;
+                        _PyFrame_SetStackPointer(frame, stack_pointer);
+                        _PyFrame_StackPointerValidate(frame);
+                        PyStackRef_CLOSE(temp);
+                        _PyFrame_StackPointerInvalidate(frame);
+                    }
+                    // flush
+                    // _CHECK_FUNCTION_VERSION
+                    {
+                        uint32_t func_version = read_u32(&this_instr[2].cache);
+                        PyObject *callable_o = PyStackRef_AsPyObjectBorrow(callable);
+                        if (!PyFunction_Check(callable_o)) {
+                            SWITCH_OP_DEOPT(CALL);
+                        }
+                        PyFunctionObject *func = (PyFunctionObject *)callable_o;
+                        if (func->func_version != func_version) {
+                            SWITCH_OP_DEOPT(CALL);
+                        }
+                    }
+                    // _CHECK_FUNCTION_EXACT_ARGS
+                    {
+                        PyObject *callable_o = PyStackRef_AsPyObjectBorrow(callable);
+                        assert(PyFunction_Check(callable_o));
+                        PyFunctionObject *func = (PyFunctionObject *)callable_o;
+                        PyCodeObject *code = (PyCodeObject *)func->func_code;
+                        if (code->co_argcount != oparg + (!PyStackRef_IsNull(self_or_null))) {
+                            SWITCH_OP_DEOPT(CALL);
+                        }
+                    }
+                    // _CHECK_STACK_SPACE
+                    {
+                        PyObject *callable_o = PyStackRef_AsPyObjectBorrow(callable);
+                        PyFunctionObject *func = (PyFunctionObject *)callable_o;
+                        PyCodeObject *code = (PyCodeObject *)func->func_code;
+                        if (!_PyThreadState_HasStackSpace(tstate, code->co_framesize)) {
+                            SWITCH_OP_DEOPT(CALL);
+                        }
+                    }
+                    // _CHECK_RECURSION_REMAINING
+                    {
+                        if (tstate->py_recursion_remaining <= 1) {
+                            SWITCH_OP_DEOPT(CALL);
+                        }
+                    }
+                    // _INIT_CALL_PY_EXACT_ARGS
+                    {
+                        args = &stack_pointer[-oparg];
+                        int has_self = !PyStackRef_IsNull(self_or_null);
+                        STAT_INC(CALL, hit);
+                        _PyInterpreterFrame *pushed_frame = _PyFrame_PushUnchecked(tstate, callable, oparg + has_self, frame);
+                        _PyStackRef *first_non_self_local = pushed_frame->localsplus + has_self;
+                        pushed_frame->localsplus[0] = self_or_null;
+                        for (int i = 0; i < oparg; i++) {
+                            first_non_self_local[i] = args[i];
+                        }
+                        new_frame = PyStackRef_Wrap(pushed_frame);
+                    }
+                    // _START_LAZY_CORO
+                    {
+                        MAYBE_START_LAZY_CORO(PyStackRef_Unwrap(new_frame));
+                    }
+                    // _SAVE_RETURN_OFFSET
+                    {
+                        #if TIER_ONE
+                        frame->return_offset = (uint16_t)(next_instr - this_instr);
+                        #endif
+                        #if TIER_TWO
+                        frame->return_offset = oparg;
+                        #endif
+                    }
+                    // _PUSH_FRAME
+                    {
+                        assert(!IS_PEP523_HOOKED(tstate));
+                        _PyInterpreterFrame *temp = PyStackRef_Unwrap(new_frame);
+                        stack_pointer += -2 - oparg;
+                        ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                        _PyFrame_SetStackPointer(frame, stack_pointer);
+                        _PyFrame_StackPointerValidate(frame);
+                        assert(temp->previous == frame || temp->previous->previous == frame);
+                        CALL_STAT_INC(inlined_py_calls);
+                        frame = tstate->current_frame = temp;
+                        tstate->py_recursion_remaining--;
+                        stack_pointer = _PyFrame_GetStackPointer(frame);
+                        _PyFrame_StackPointerInvalidate(frame);
+                        LOAD_IP(0);
+                        #ifdef Py_DEBUG
+                        assert(frame->previous->stackpointer_valid == 1);
+                        #endif
+                        DTRACE_FUNCTION_ENTRY();
+                        LLTRACE_RESUME_FRAME();
+                    }
+                    DISPATCH();
+                }
+                case SWITCH_CASE_CALL_BOUND_METHOD_GENERAL_AWAITED: {
+                    // The instruction is as long as its family's generic instruction.
+                    next_instr = this_instr + 1 + INLINE_CACHE_ENTRIES_CALL;
+                    SWITCH_CASE_STATS(SWITCH_CASE_CALL_BOUND_METHOD_GENERAL_AWAITED);
+                    static_assert(INLINE_CACHE_ENTRIES_CALL == 3, "incorrect cache size");
+                    _PyStackRef callable;
+                    _PyStackRef null;
+                    _PyStackRef self_or_null;
+                    _PyStackRef *args;
+                    _PyStackRef new_frame;
+                    /* Skip 1 cache entry */
+                    // _CHECK_PEP_523
+                    {
+                        if (IS_PEP523_HOOKED(tstate)) {
+                            SWITCH_OP_DEOPT(CALL);
+                        }
+                    }
+                    // _CHECK_METHOD_VERSION
+                    {
+                        null = stack_pointer[-1 - oparg];
+                        callable = stack_pointer[-2 - oparg];
+                        uint32_t func_version = read_u32(&this_instr[2].cache);
+                        PyObject *callable_o = PyStackRef_AsPyObjectBorrow(callable);
+                        if (Py_TYPE(callable_o) != &PyMethod_Type) {
+                            SWITCH_OP_DEOPT(CALL);
+                        }
+                        PyObject *func = ((PyMethodObject *)callable_o)->im_func;
+                        if (!PyFunction_Check(func)) {
+                            SWITCH_OP_DEOPT(CALL);
+                        }
+                        if (((PyFunctionObject *)func)->func_version != func_version) {
+                            SWITCH_OP_DEOPT(CALL);
+                        }
+                        if (!PyStackRef_IsNull(null)) {
+                            SWITCH_OP_DEOPT(CALL);
+                        }
+                    }
+                    // _EXPAND_METHOD
+                    {
+                        self_or_null = null;
+                        PyObject *callable_o = PyStackRef_AsPyObjectBorrow(callable);
+                        assert(PyStackRef_IsNull(self_or_null));
+                        assert(Py_TYPE(callable_o) == &PyMethod_Type);
+                        self_or_null = PyStackRef_FromPyObjectNew(((PyMethodObject *)callable_o)->im_self);
+                        _PyStackRef temp = callable;
+                        callable = PyStackRef_FromPyObjectNew(((PyMethodObject *)callable_o)->im_func);
+                        assert(PyStackRef_FunctionCheck(callable));
+                        stack_pointer[-2 - oparg] = callable;
+                        stack_pointer[-1 - oparg] = self_or_null;
+                        _PyFrame_SetStackPointer(frame, stack_pointer);
+                        _PyFrame_StackPointerValidate(frame);
+                        PyStackRef_CLOSE(temp);
+                        _PyFrame_StackPointerInvalidate(frame);
+                    }
+                    // flush
+                    // _CHECK_RECURSION_REMAINING
+                    {
+                        if (tstate->py_recursion_remaining <= 1) {
+                            SWITCH_OP_DEOPT(CALL);
+                        }
+                    }
+                    // _PY_FRAME_GENERAL
+                    {
+                        args = &stack_pointer[-oparg];
+                        PyObject *callable_o = PyStackRef_AsPyObjectBorrow(callable);
+                        int total_args = oparg;
+                        if (!PyStackRef_IsNull(self_or_null)) {
+                            args--;
+                            total_args++;
+                        }
+                        assert(Py_TYPE(callable_o) == &PyFunction_Type);
+                        int code_flags = ((PyCodeObject*)PyFunction_GET_CODE(callable_o))->co_flags;
+                        PyObject *locals = code_flags & CO_OPTIMIZED ? NULL : Py_NewRef(PyFunction_GET_GLOBALS(callable_o));
+                        assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                        _PyFrame_StackPointerValidate(frame);
+                        _PyInterpreterFrame *temp = _PyEvalFramePushAndInit(
+                            tstate, callable, locals,
+                            args, total_args, NULL, frame
+                        );
+                        _PyFrame_StackPointerInvalidate(frame);
+                        stack_pointer += -2 - oparg;
+                        ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                        if (temp == NULL) {
+                            JUMP_TO_LABEL(error);
+                        }
+                        new_frame = PyStackRef_Wrap(temp);
+                    }
+                    // _START_LAZY_CORO
+                    {
+                        MAYBE_START_LAZY_CORO(PyStackRef_Unwrap(new_frame));
+                    }
+                    // _SAVE_RETURN_OFFSET
+                    {
+                        #if TIER_ONE
+                        frame->return_offset = (uint16_t)(next_instr - this_instr);
+                        #endif
+                        #if TIER_TWO
+                        frame->return_offset = oparg;
+                        #endif
+                    }
+                    // _PUSH_FRAME
+                    {
+                        assert(!IS_PEP523_HOOKED(tstate));
+                        _PyInterpreterFrame *temp = PyStackRef_Unwrap(new_frame);
+                        _PyFrame_SetStackPointer(frame, stack_pointer);
+                        _PyFrame_StackPointerValidate(frame);
+                        assert(temp->previous == frame || temp->previous->previous == frame);
+                        CALL_STAT_INC(inlined_py_calls);
+                        frame = tstate->current_frame = temp;
+                        tstate->py_recursion_remaining--;
+                        stack_pointer = _PyFrame_GetStackPointer(frame);
+                        _PyFrame_StackPointerInvalidate(frame);
+                        LOAD_IP(0);
+                        #ifdef Py_DEBUG
+                        assert(frame->previous->stackpointer_valid == 1);
+                        #endif
+                        DTRACE_FUNCTION_ENTRY();
+                        LLTRACE_RESUME_FRAME();
+                    }
+                    DISPATCH();
+                }
+                case SWITCH_CASE_CALL_GENEXPR: {
+                    // The instruction is as long as its family's generic instruction.
+                    next_instr = this_instr + 1 + INLINE_CACHE_ENTRIES_CALL;
+                    SWITCH_CASE_STATS(SWITCH_CASE_CALL_GENEXPR);
+                    static_assert(INLINE_CACHE_ENTRIES_CALL == 3, "incorrect cache size");
+                    _PyStackRef callable;
+                    _PyStackRef self_or_null;
+                    _PyStackRef iterable;
+                    _PyStackRef *args;
+                    _PyStackRef new_frame;
+                    /* Skip 1 cache entry */
+                    /* Skip 2 cache entries */
+                    // _CHECK_PEP_523
+                    {
+                        if (IS_PEP523_HOOKED(tstate)) {
+                            SWITCH_OP_DEOPT(CALL);
+                        }
+                    }
+                    // _GUARD_CALLABLE_CODE
+                    {
+                        self_or_null = stack_pointer[-1 - oparg];
+                        callable = stack_pointer[-2 - oparg];
+                        if (PyStackRef_TYPE(callable) != &PyCode_Type) {
+                            SWITCH_OP_DEOPT(CALL);
+                        }
+                        if (PyStackRef_IsNull(self_or_null)) {
+                            SWITCH_OP_DEOPT(CALL);
+                        }
+                        if (oparg != 0) {
+                            SWITCH_OP_DEOPT(CALL);
+                        }
+                        PyCodeObject *code = (PyCodeObject *)PyStackRef_AsPyObjectBorrow(callable);
+                        if (!_PyThreadState_HasStackSpace(tstate, code->co_framesize)) {
+                            SWITCH_OP_DEOPT(CALL);
+                        }
+                    }
+                    // _CHECK_RECURSION_REMAINING
+                    {
+                        if (tstate->py_recursion_remaining <= 1) {
+                            SWITCH_OP_DEOPT(CALL);
+                        }
+                    }
+                    // _INIT_CALL_GENEXPR
+                    {
+                        args = &stack_pointer[-oparg];
+                        iterable = self_or_null;
+                        assert(oparg == 0);
+                        (void)args;
+                        PyCodeObject *code = (PyCodeObject *)PyStackRef_AsPyObjectBorrow(callable);
+                        STAT_INC(CALL, hit);
+                        _PyFrame_SetStackPointer(frame, stack_pointer);
+                        _PyFrame_StackPointerValidate(frame);
+                        _PyInterpreterFrame *pushed_frame = _PyFrame_PushUncheckedForCode(
+                            tstate, PyStackRef_DUP(frame->f_funcobj), code, 1, frame);
+                        _PyFrame_StackPointerInvalidate(frame);
+                        pushed_frame->localsplus[0] = iterable;
+                        _PyStackRef temp = callable;
+                        stack_pointer += -2 - oparg;
+                        ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                        _PyFrame_SetStackPointer(frame, stack_pointer);
+                        _PyFrame_StackPointerValidate(frame);
+                        PyStackRef_CLOSE(temp);
+                        _PyFrame_StackPointerInvalidate(frame);
+                        new_frame = PyStackRef_Wrap(pushed_frame);
+                    }
+                    // _SAVE_RETURN_OFFSET
+                    {
+                        #if TIER_ONE
+                        frame->return_offset = (uint16_t)(next_instr - this_instr);
+                        #endif
+                        #if TIER_TWO
+                        frame->return_offset = oparg;
+                        #endif
+                    }
+                    // _PUSH_FRAME
+                    {
+                        assert(!IS_PEP523_HOOKED(tstate));
+                        _PyInterpreterFrame *temp = PyStackRef_Unwrap(new_frame);
+                        assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                        _PyFrame_StackPointerValidate(frame);
+                        assert(temp->previous == frame || temp->previous->previous == frame);
+                        CALL_STAT_INC(inlined_py_calls);
+                        frame = tstate->current_frame = temp;
+                        tstate->py_recursion_remaining--;
+                        stack_pointer = _PyFrame_GetStackPointer(frame);
+                        _PyFrame_StackPointerInvalidate(frame);
+                        LOAD_IP(0);
+                        #ifdef Py_DEBUG
+                        assert(frame->previous->stackpointer_valid == 1);
+                        #endif
+                        DTRACE_FUNCTION_ENTRY();
+                        LLTRACE_RESUME_FRAME();
+                    }
+                    DISPATCH();
+                }
+                case SWITCH_CASE_CALL_KW_BOUND_METHOD_AWAITED: {
+                    // The instruction is as long as its family's generic instruction.
+                    next_instr = this_instr + 1 + INLINE_CACHE_ENTRIES_CALL_KW;
+                    SWITCH_CASE_STATS(SWITCH_CASE_CALL_KW_BOUND_METHOD_AWAITED);
+                    static_assert(INLINE_CACHE_ENTRIES_CALL_KW == 3, "incorrect cache size");
+                    _PyStackRef callable;
+                    _PyStackRef null;
+                    _PyStackRef self_or_null;
+                    _PyStackRef *args;
+                    _PyStackRef kwnames;
+                    _PyStackRef new_frame;
+                    /* Skip 1 cache entry */
+                    // _CHECK_PEP_523
+                    {
+                        if (IS_PEP523_HOOKED(tstate)) {
+                            SWITCH_OP_DEOPT(CALL_KW);
+                        }
+                    }
+                    // _CHECK_METHOD_VERSION_KW
+                    {
+                        null = stack_pointer[-2 - oparg];
+                        callable = stack_pointer[-3 - oparg];
+                        uint32_t func_version = read_u32(&this_instr[2].cache);
+                        PyObject *callable_o = PyStackRef_AsPyObjectBorrow(callable);
+                        if (Py_TYPE(callable_o) != &PyMethod_Type) {
+                            SWITCH_OP_DEOPT(CALL_KW);
+                        }
+                        PyObject *func = ((PyMethodObject *)callable_o)->im_func;
+                        if (!PyFunction_Check(func)) {
+                            SWITCH_OP_DEOPT(CALL_KW);
+                        }
+                        if (((PyFunctionObject *)func)->func_version != func_version) {
+                            SWITCH_OP_DEOPT(CALL_KW);
+                        }
+                        if (!PyStackRef_IsNull(null)) {
+                            SWITCH_OP_DEOPT(CALL_KW);
+                        }
+                    }
+                    // _EXPAND_METHOD_KW
+                    {
+                        self_or_null = null;
+                        assert(PyStackRef_IsNull(self_or_null));
+                        _PyStackRef callable_s = callable;
+                        PyObject *callable_o = PyStackRef_AsPyObjectBorrow(callable);
+                        assert(Py_TYPE(callable_o) == &PyMethod_Type);
+                        self_or_null = PyStackRef_FromPyObjectNew(((PyMethodObject *)callable_o)->im_self);
+                        callable = PyStackRef_FromPyObjectNew(((PyMethodObject *)callable_o)->im_func);
+                        assert(PyStackRef_FunctionCheck(callable));
+                        stack_pointer[-3 - oparg] = callable;
+                        stack_pointer[-2 - oparg] = self_or_null;
+                        _PyFrame_SetStackPointer(frame, stack_pointer);
+                        _PyFrame_StackPointerValidate(frame);
+                        PyStackRef_CLOSE(callable_s);
+                        _PyFrame_StackPointerInvalidate(frame);
+                    }
+                    // flush
+                    // _PY_FRAME_KW
+                    {
+                        kwnames = stack_pointer[-1];
+                        args = &stack_pointer[-1 - oparg];
+                        PyObject *callable_o = PyStackRef_AsPyObjectBorrow(callable);
+                        int total_args = oparg;
+                        _PyStackRef *arguments = args;
+                        if (!PyStackRef_IsNull(self_or_null)) {
+                            arguments--;
+                            total_args++;
+                        }
+                        PyObject *kwnames_o = PyStackRef_AsPyObjectBorrow(kwnames);
+                        int positional_args = total_args - (int)PyTuple_GET_SIZE(kwnames_o);
+                        assert(Py_TYPE(callable_o) == &PyFunction_Type);
+                        int code_flags = ((PyCodeObject*)PyFunction_GET_CODE(callable_o))->co_flags;
+                        PyObject *locals = code_flags & CO_OPTIMIZED ? NULL : Py_NewRef(PyFunction_GET_GLOBALS(callable_o));
+                        assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                        _PyFrame_StackPointerValidate(frame);
+                        _PyInterpreterFrame *temp = _PyEvalFramePushAndInit(
+                            tstate, callable, locals,
+                            arguments, positional_args, kwnames_o, frame
+                        );
+                        _PyFrame_StackPointerInvalidate(frame);
+                        stack_pointer += -1;
+                        ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                        _PyFrame_SetStackPointer(frame, stack_pointer);
+                        _PyFrame_StackPointerValidate(frame);
+                        PyStackRef_CLOSE(kwnames);
+                        _PyFrame_StackPointerInvalidate(frame);
+                        stack_pointer += -2 - oparg;
+                        ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                        if (temp == NULL) {
+                            JUMP_TO_LABEL(error);
+                        }
+                        new_frame = PyStackRef_Wrap(temp);
+                    }
+                    // _START_LAZY_CORO
+                    {
+                        MAYBE_START_LAZY_CORO(PyStackRef_Unwrap(new_frame));
+                    }
+                    // _SAVE_RETURN_OFFSET
+                    {
+                        #if TIER_ONE
+                        frame->return_offset = (uint16_t)(next_instr - this_instr);
+                        #endif
+                        #if TIER_TWO
+                        frame->return_offset = oparg;
+                        #endif
+                    }
+                    // _PUSH_FRAME
+                    {
+                        assert(!IS_PEP523_HOOKED(tstate));
+                        _PyInterpreterFrame *temp = PyStackRef_Unwrap(new_frame);
+                        _PyFrame_SetStackPointer(frame, stack_pointer);
+                        _PyFrame_StackPointerValidate(frame);
+                        assert(temp->previous == frame || temp->previous->previous == frame);
+                        CALL_STAT_INC(inlined_py_calls);
+                        frame = tstate->current_frame = temp;
+                        tstate->py_recursion_remaining--;
+                        stack_pointer = _PyFrame_GetStackPointer(frame);
+                        _PyFrame_StackPointerInvalidate(frame);
+                        LOAD_IP(0);
+                        #ifdef Py_DEBUG
+                        assert(frame->previous->stackpointer_valid == 1);
+                        #endif
+                        DTRACE_FUNCTION_ENTRY();
+                        LLTRACE_RESUME_FRAME();
+                    }
+                    DISPATCH();
+                }
+                case SWITCH_CASE_CALL_KW_PY_AWAITED: {
+                    // The instruction is as long as its family's generic instruction.
+                    next_instr = this_instr + 1 + INLINE_CACHE_ENTRIES_CALL_KW;
+                    SWITCH_CASE_STATS(SWITCH_CASE_CALL_KW_PY_AWAITED);
+                    static_assert(INLINE_CACHE_ENTRIES_CALL_KW == 3, "incorrect cache size");
+                    _PyStackRef callable;
+                    _PyStackRef self_or_null;
+                    _PyStackRef *args;
+                    _PyStackRef kwnames;
+                    _PyStackRef new_frame;
+                    /* Skip 1 cache entry */
+                    // _CHECK_PEP_523
+                    {
+                        if (IS_PEP523_HOOKED(tstate)) {
+                            SWITCH_OP_DEOPT(CALL_KW);
+                        }
+                    }
+                    // _CHECK_FUNCTION_VERSION_KW
+                    {
+                        callable = stack_pointer[-3 - oparg];
+                        uint32_t func_version = read_u32(&this_instr[2].cache);
+                        PyObject *callable_o = PyStackRef_AsPyObjectBorrow(callable);
+                        if (!PyFunction_Check(callable_o)) {
+                            SWITCH_OP_DEOPT(CALL_KW);
+                        }
+                        PyFunctionObject *func = (PyFunctionObject *)callable_o;
+                        if (func->func_version != func_version) {
+                            SWITCH_OP_DEOPT(CALL_KW);
+                        }
+                    }
+                    // _CHECK_RECURSION_REMAINING
+                    {
+                        if (tstate->py_recursion_remaining <= 1) {
+                            SWITCH_OP_DEOPT(CALL_KW);
+                        }
+                    }
+                    // _PY_FRAME_KW
+                    {
+                        kwnames = stack_pointer[-1];
+                        args = &stack_pointer[-1 - oparg];
+                        self_or_null = stack_pointer[-2 - oparg];
+                        PyObject *callable_o = PyStackRef_AsPyObjectBorrow(callable);
+                        int total_args = oparg;
+                        _PyStackRef *arguments = args;
+                        if (!PyStackRef_IsNull(self_or_null)) {
+                            arguments--;
+                            total_args++;
+                        }
+                        PyObject *kwnames_o = PyStackRef_AsPyObjectBorrow(kwnames);
+                        int positional_args = total_args - (int)PyTuple_GET_SIZE(kwnames_o);
+                        assert(Py_TYPE(callable_o) == &PyFunction_Type);
+                        int code_flags = ((PyCodeObject*)PyFunction_GET_CODE(callable_o))->co_flags;
+                        PyObject *locals = code_flags & CO_OPTIMIZED ? NULL : Py_NewRef(PyFunction_GET_GLOBALS(callable_o));
+                        _PyFrame_SetStackPointer(frame, stack_pointer);
+                        _PyFrame_StackPointerValidate(frame);
+                        _PyInterpreterFrame *temp = _PyEvalFramePushAndInit(
+                            tstate, callable, locals,
+                            arguments, positional_args, kwnames_o, frame
+                        );
+                        _PyFrame_StackPointerInvalidate(frame);
+                        stack_pointer += -1;
+                        ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                        _PyFrame_SetStackPointer(frame, stack_pointer);
+                        _PyFrame_StackPointerValidate(frame);
+                        PyStackRef_CLOSE(kwnames);
+                        _PyFrame_StackPointerInvalidate(frame);
+                        stack_pointer += -2 - oparg;
+                        ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                        if (temp == NULL) {
+                            JUMP_TO_LABEL(error);
+                        }
+                        new_frame = PyStackRef_Wrap(temp);
+                    }
+                    // _START_LAZY_CORO
+                    {
+                        MAYBE_START_LAZY_CORO(PyStackRef_Unwrap(new_frame));
+                    }
+                    // _SAVE_RETURN_OFFSET
+                    {
+                        #if TIER_ONE
+                        frame->return_offset = (uint16_t)(next_instr - this_instr);
+                        #endif
+                        #if TIER_TWO
+                        frame->return_offset = oparg;
+                        #endif
+                    }
+                    // _PUSH_FRAME
+                    {
+                        assert(!IS_PEP523_HOOKED(tstate));
+                        _PyInterpreterFrame *temp = PyStackRef_Unwrap(new_frame);
+                        _PyFrame_SetStackPointer(frame, stack_pointer);
+                        _PyFrame_StackPointerValidate(frame);
+                        assert(temp->previous == frame || temp->previous->previous == frame);
+                        CALL_STAT_INC(inlined_py_calls);
+                        frame = tstate->current_frame = temp;
+                        tstate->py_recursion_remaining--;
+                        stack_pointer = _PyFrame_GetStackPointer(frame);
+                        _PyFrame_StackPointerInvalidate(frame);
+                        LOAD_IP(0);
+                        #ifdef Py_DEBUG
+                        assert(frame->previous->stackpointer_valid == 1);
+                        #endif
+                        DTRACE_FUNCTION_ENTRY();
+                        LLTRACE_RESUME_FRAME();
+                    }
+                    DISPATCH();
+                }
+                case SWITCH_CASE_CALL_LIST_APPEND_UNIQUE: {
+                    // The instruction is as long as its family's generic instruction.
+                    next_instr = this_instr + 1 + INLINE_CACHE_ENTRIES_CALL;
+                    SWITCH_CASE_STATS(SWITCH_CASE_CALL_LIST_APPEND_UNIQUE);
+                    static_assert(INLINE_CACHE_ENTRIES_CALL == 3, "incorrect cache size");
+                    _PyStackRef callable;
+                    _PyStackRef nos;
+                    _PyStackRef self;
+                    _PyStackRef arg;
+                    _PyStackRef none;
+                    _PyStackRef c;
+                    _PyStackRef s;
+                    _PyStackRef value;
+                    /* Skip 1 cache entry */
+                    /* Skip 2 cache entries */
+                    // _GUARD_CALLABLE_LIST_APPEND
+                    {
+                        callable = stack_pointer[-3];
+                        PyObject *callable_o = PyStackRef_AsPyObjectBorrow(callable);
+                        PyInterpreterState *interp = tstate->interp;
+                        if (callable_o != interp->callable_cache.list_append) {
+                            SWITCH_OP_DEOPT(CALL);
+                        }
+                    }
+                    // _GUARD_NOS_NOT_NULL
+                    {
+                        nos = stack_pointer[-2];
+                        if (PyStackRef_IsNull(nos)) {
+                            SWITCH_OP_DEOPT(CALL);
+                        }
+                    }
+                    // _GUARD_NOS_LIST
+                    {
+                        PyObject *o = PyStackRef_AsPyObjectBorrow(nos);
+                        if (!PyList_CheckExact(o)) {
+                            SWITCH_OP_DEOPT(CALL);
+                        }
+                    }
+                    // _CALL_LIST_APPEND_UNIQUE
+                    {
+                        arg = stack_pointer[-1];
+                        self = nos;
+                        assert(oparg == 1);
+                        PyObject *self_o = PyStackRef_AsPyObjectBorrow(self);
+                        if (!_PyObject_IsUniquelyReferenced(self_o)) {
+                            SWITCH_OP_DEOPT(CALL);
+                        }
+                        STAT_INC(CALL, hit);
+                        int err = _PyList_AppendTakeRef((PyListObject *)self_o, PyStackRef_AsPyObjectSteal(arg));
+                        if (err) {
+                            JUMP_TO_LABEL(error);
+                        }
+                        c = callable;
+                        s = self;
+                        none = PyStackRef_None;
+                    }
+                    // _POP_TOP
+                    {
+                        value = s;
+                        stack_pointer[-3] = none;
+                        stack_pointer[-2] = c;
+                        stack_pointer += -1;
+                        ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                        _PyFrame_SetStackPointer(frame, stack_pointer);
+                        _PyFrame_StackPointerValidate(frame);
+                        PyStackRef_XCLOSE(value);
+                        _PyFrame_StackPointerInvalidate(frame);
+                    }
+                    // _POP_TOP
+                    {
+                        value = c;
+                        stack_pointer += -1;
+                        ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                        _PyFrame_SetStackPointer(frame, stack_pointer);
+                        _PyFrame_StackPointerValidate(frame);
+                        PyStackRef_XCLOSE(value);
+                        _PyFrame_StackPointerInvalidate(frame);
+                    }
+                    DISPATCH();
+                }
+                case SWITCH_CASE_CALL_PY_EXACT_ARGS_AWAITED: {
+                    // The instruction is as long as its family's generic instruction.
+                    next_instr = this_instr + 1 + INLINE_CACHE_ENTRIES_CALL;
+                    SWITCH_CASE_STATS(SWITCH_CASE_CALL_PY_EXACT_ARGS_AWAITED);
+                    static_assert(INLINE_CACHE_ENTRIES_CALL == 3, "incorrect cache size");
+                    _PyStackRef callable;
+                    _PyStackRef self_or_null;
+                    _PyStackRef *args;
+                    _PyStackRef new_frame;
+                    /* Skip 1 cache entry */
+                    // _CHECK_PEP_523
+                    {
+                        if (IS_PEP523_HOOKED(tstate)) {
+                            SWITCH_OP_DEOPT(CALL);
+                        }
+                    }
+                    // _CHECK_FUNCTION_VERSION
+                    {
+                        callable = stack_pointer[-2 - oparg];
+                        uint32_t func_version = read_u32(&this_instr[2].cache);
+                        PyObject *callable_o = PyStackRef_AsPyObjectBorrow(callable);
+                        if (!PyFunction_Check(callable_o)) {
+                            SWITCH_OP_DEOPT(CALL);
+                        }
+                        PyFunctionObject *func = (PyFunctionObject *)callable_o;
+                        if (func->func_version != func_version) {
+                            SWITCH_OP_DEOPT(CALL);
+                        }
+                    }
+                    // _CHECK_FUNCTION_EXACT_ARGS
+                    {
+                        self_or_null = stack_pointer[-1 - oparg];
+                        PyObject *callable_o = PyStackRef_AsPyObjectBorrow(callable);
+                        assert(PyFunction_Check(callable_o));
+                        PyFunctionObject *func = (PyFunctionObject *)callable_o;
+                        PyCodeObject *code = (PyCodeObject *)func->func_code;
+                        if (code->co_argcount != oparg + (!PyStackRef_IsNull(self_or_null))) {
+                            SWITCH_OP_DEOPT(CALL);
+                        }
+                    }
+                    // _CHECK_STACK_SPACE
+                    {
+                        PyObject *callable_o = PyStackRef_AsPyObjectBorrow(callable);
+                        PyFunctionObject *func = (PyFunctionObject *)callable_o;
+                        PyCodeObject *code = (PyCodeObject *)func->func_code;
+                        if (!_PyThreadState_HasStackSpace(tstate, code->co_framesize)) {
+                            SWITCH_OP_DEOPT(CALL);
+                        }
+                    }
+                    // _CHECK_RECURSION_REMAINING
+                    {
+                        if (tstate->py_recursion_remaining <= 1) {
+                            SWITCH_OP_DEOPT(CALL);
+                        }
+                    }
+                    // _INIT_CALL_PY_EXACT_ARGS
+                    {
+                        args = &stack_pointer[-oparg];
+                        int has_self = !PyStackRef_IsNull(self_or_null);
+                        STAT_INC(CALL, hit);
+                        _PyInterpreterFrame *pushed_frame = _PyFrame_PushUnchecked(tstate, callable, oparg + has_self, frame);
+                        _PyStackRef *first_non_self_local = pushed_frame->localsplus + has_self;
+                        pushed_frame->localsplus[0] = self_or_null;
+                        for (int i = 0; i < oparg; i++) {
+                            first_non_self_local[i] = args[i];
+                        }
+                        new_frame = PyStackRef_Wrap(pushed_frame);
+                    }
+                    // _START_LAZY_CORO
+                    {
+                        MAYBE_START_LAZY_CORO(PyStackRef_Unwrap(new_frame));
+                    }
+                    // _SAVE_RETURN_OFFSET
+                    {
+                        #if TIER_ONE
+                        frame->return_offset = (uint16_t)(next_instr - this_instr);
+                        #endif
+                        #if TIER_TWO
+                        frame->return_offset = oparg;
+                        #endif
+                    }
+                    // _PUSH_FRAME
+                    {
+                        assert(!IS_PEP523_HOOKED(tstate));
+                        _PyInterpreterFrame *temp = PyStackRef_Unwrap(new_frame);
+                        stack_pointer += -2 - oparg;
+                        ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                        _PyFrame_SetStackPointer(frame, stack_pointer);
+                        _PyFrame_StackPointerValidate(frame);
+                        assert(temp->previous == frame || temp->previous->previous == frame);
+                        CALL_STAT_INC(inlined_py_calls);
+                        frame = tstate->current_frame = temp;
+                        tstate->py_recursion_remaining--;
+                        stack_pointer = _PyFrame_GetStackPointer(frame);
+                        _PyFrame_StackPointerInvalidate(frame);
+                        LOAD_IP(0);
+                        #ifdef Py_DEBUG
+                        assert(frame->previous->stackpointer_valid == 1);
+                        #endif
+                        DTRACE_FUNCTION_ENTRY();
+                        LLTRACE_RESUME_FRAME();
+                    }
+                    DISPATCH();
+                }
+                case SWITCH_CASE_CALL_PY_GENERAL_AWAITED: {
+                    // The instruction is as long as its family's generic instruction.
+                    next_instr = this_instr + 1 + INLINE_CACHE_ENTRIES_CALL;
+                    SWITCH_CASE_STATS(SWITCH_CASE_CALL_PY_GENERAL_AWAITED);
+                    static_assert(INLINE_CACHE_ENTRIES_CALL == 3, "incorrect cache size");
+                    _PyStackRef callable;
+                    _PyStackRef self_or_null;
+                    _PyStackRef *args;
+                    _PyStackRef new_frame;
+                    /* Skip 1 cache entry */
+                    // _CHECK_PEP_523
+                    {
+                        if (IS_PEP523_HOOKED(tstate)) {
+                            SWITCH_OP_DEOPT(CALL);
+                        }
+                    }
+                    // _CHECK_FUNCTION_VERSION
+                    {
+                        callable = stack_pointer[-2 - oparg];
+                        uint32_t func_version = read_u32(&this_instr[2].cache);
+                        PyObject *callable_o = PyStackRef_AsPyObjectBorrow(callable);
+                        if (!PyFunction_Check(callable_o)) {
+                            SWITCH_OP_DEOPT(CALL);
+                        }
+                        PyFunctionObject *func = (PyFunctionObject *)callable_o;
+                        if (func->func_version != func_version) {
+                            SWITCH_OP_DEOPT(CALL);
+                        }
+                    }
+                    // _CHECK_RECURSION_REMAINING
+                    {
+                        if (tstate->py_recursion_remaining <= 1) {
+                            SWITCH_OP_DEOPT(CALL);
+                        }
+                    }
+                    // _PY_FRAME_GENERAL
+                    {
+                        args = &stack_pointer[-oparg];
+                        self_or_null = stack_pointer[-1 - oparg];
+                        PyObject *callable_o = PyStackRef_AsPyObjectBorrow(callable);
+                        int total_args = oparg;
+                        if (!PyStackRef_IsNull(self_or_null)) {
+                            args--;
+                            total_args++;
+                        }
+                        assert(Py_TYPE(callable_o) == &PyFunction_Type);
+                        int code_flags = ((PyCodeObject*)PyFunction_GET_CODE(callable_o))->co_flags;
+                        PyObject *locals = code_flags & CO_OPTIMIZED ? NULL : Py_NewRef(PyFunction_GET_GLOBALS(callable_o));
+                        _PyFrame_SetStackPointer(frame, stack_pointer);
+                        _PyFrame_StackPointerValidate(frame);
+                        _PyInterpreterFrame *temp = _PyEvalFramePushAndInit(
+                            tstate, callable, locals,
+                            args, total_args, NULL, frame
+                        );
+                        _PyFrame_StackPointerInvalidate(frame);
+                        stack_pointer += -2 - oparg;
+                        ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                        if (temp == NULL) {
+                            JUMP_TO_LABEL(error);
+                        }
+                        new_frame = PyStackRef_Wrap(temp);
+                    }
+                    // _START_LAZY_CORO
+                    {
+                        MAYBE_START_LAZY_CORO(PyStackRef_Unwrap(new_frame));
+                    }
+                    // _SAVE_RETURN_OFFSET
+                    {
+                        #if TIER_ONE
+                        frame->return_offset = (uint16_t)(next_instr - this_instr);
+                        #endif
+                        #if TIER_TWO
+                        frame->return_offset = oparg;
+                        #endif
+                    }
+                    // _PUSH_FRAME
+                    {
+                        assert(!IS_PEP523_HOOKED(tstate));
+                        _PyInterpreterFrame *temp = PyStackRef_Unwrap(new_frame);
+                        _PyFrame_SetStackPointer(frame, stack_pointer);
+                        _PyFrame_StackPointerValidate(frame);
+                        assert(temp->previous == frame || temp->previous->previous == frame);
+                        CALL_STAT_INC(inlined_py_calls);
+                        frame = tstate->current_frame = temp;
+                        tstate->py_recursion_remaining--;
+                        stack_pointer = _PyFrame_GetStackPointer(frame);
+                        _PyFrame_StackPointerInvalidate(frame);
+                        LOAD_IP(0);
+                        #ifdef Py_DEBUG
+                        assert(frame->previous->stackpointer_valid == 1);
+                        #endif
+                        DTRACE_FUNCTION_ENTRY();
+                        LLTRACE_RESUME_FRAME();
+                    }
+                    DISPATCH();
+                }
+                case SWITCH_CASE_FOR_ITER_MAP: {
+                    // The instruction is as long as its family's generic instruction.
+                    next_instr = this_instr + 1 + INLINE_CACHE_ENTRIES_FOR_ITER;
+                    SWITCH_CASE_STATS(SWITCH_CASE_FOR_ITER_MAP);
+                    static_assert(INLINE_CACHE_ENTRIES_FOR_ITER == 1, "incorrect cache size");
+                    _PyStackRef iter;
+                    /* Skip 1 cache entry */
+                    iter = stack_pointer[-2];
+                    PyObject *map_o = PyStackRef_AsPyObjectBorrow(iter);
+                    if (Py_TYPE(map_o) != &PyMap_Type) {
+                        SWITCH_OP_DEOPT(FOR_ITER);
+                    }
+                    if (IS_PEP523_HOOKED(tstate)) {
+                        SWITCH_OP_DEOPT(FOR_ITER);
+                    }
+                    _PyMapObject *lz = (_PyMapObject *)map_o;
+                    if (PyTuple_GET_SIZE(lz->iters) != 1) {
+                        SWITCH_OP_DEOPT(FOR_ITER);
+                    }
+                    PyObject *func = lz->func;
+                    if (Py_TYPE(func) != &PyFunction_Type) {
+                        SWITCH_OP_DEOPT(FOR_ITER);
+                    }
+                    if (((PyFunctionObject *)func)->vectorcall != _PyFunction_Vectorcall) {
+                        SWITCH_OP_DEOPT(FOR_ITER);
+                    }
+                    STAT_INC(FOR_ITER, hit);
+                    _PyStackRef inner = PyStackRef_FromPyObjectBorrow(PyTuple_GET_ITEM(lz->iters, 0));
+                    _PyStackRef index = PyStackRef_NULL;
+                    _PyFrame_SetStackPointer(frame, stack_pointer);
+                    _PyFrame_StackPointerValidate(frame);
+                    _PyStackRef item = _PyForIter_VirtualIteratorNext(tstate, frame, inner, &index);
+                    _PyFrame_StackPointerInvalidate(frame);
+                    if (!PyStackRef_IsValid(item)) {
+                        if (PyStackRef_IsError(item)) {
+                            JUMP_TO_LABEL(error);
+                        }
+                        JUMPBY(oparg + 1);
+                        DISPATCH();
+                    }
+                    int code_flags = ((PyCodeObject*)PyFunction_GET_CODE(func))->co_flags;
+                    PyObject *locals = code_flags & CO_OPTIMIZED ? NULL : Py_NewRef(PyFunction_GET_GLOBALS(func));
+                    assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                    _PyFrame_StackPointerValidate(frame);
+                    _PyInterpreterFrame *new_frame = _PyEvalFramePushAndInit(
+                        tstate, PyStackRef_FromPyObjectNew(func), locals,
+                        &item, 1, NULL, frame
+                    );
+                    _PyFrame_StackPointerInvalidate(frame);
+                    if (new_frame == NULL) {
+                        JUMP_TO_LABEL(error);
+                    }
+                    frame->return_offset = 2u ;
+                    DISPATCH_INLINED(new_frame);
+                }
+                case SWITCH_CASE_STORE_SUBSCR_BYTEARRAY_INT: {
+                    // The instruction is as long as its family's generic instruction.
+                    next_instr = this_instr + 1 + INLINE_CACHE_ENTRIES_STORE_SUBSCR;
+                    SWITCH_CASE_STATS(SWITCH_CASE_STORE_SUBSCR_BYTEARRAY_INT);
+                    static_assert(INLINE_CACHE_ENTRIES_STORE_SUBSCR == 1, "incorrect cache size");
+                    _PyStackRef value;
+                    _PyStackRef nos;
+                    _PyStackRef ba_st;
+                    _PyStackRef sub_st;
+                    // _GUARD_TOS_INT
+                    {
+                        value = stack_pointer[-1];
+                        PyObject *value_o = PyStackRef_AsPyObjectBorrow(value);
+                        if (!_PyLong_CheckExactAndCompact(value_o)) {
+                            SWITCH_OP_DEOPT(STORE_SUBSCR);
+                        }
+                    }
+                    // _GUARD_NOS_BYTEARRAY
+                    {
+                        nos = stack_pointer[-2];
+                        PyObject *o = PyStackRef_AsPyObjectBorrow(nos);
+                        if (!PyByteArray_CheckExact(o)) {
+                            SWITCH_OP_DEOPT(STORE_SUBSCR);
+                        }
+                    }
+                    /* Skip 1 cache entry */
+                    // _STORE_SUBSCR_BYTEARRAY_INT
+                    {
+                        sub_st = value;
+                        ba_st = nos;
+                        value = stack_pointer[-3];
+                        PyObject *value_o = PyStackRef_AsPyObjectBorrow(value);
+                        PyObject *ba = PyStackRef_AsPyObjectBorrow(ba_st);
+                        PyObject *sub = PyStackRef_AsPyObjectBorrow(sub_st);
+                        assert(PyLong_CheckExact(sub));
+                        assert(PyByteArray_CheckExact(ba));
+                        if (!_PyLong_IsNonNegativeCompact((PyLongObject*)sub)) {
+                            SWITCH_OP_DEOPT(STORE_SUBSCR);
+                        }
+                        if (!PyLong_CheckExact(value_o) || !_PyLong_IsNonNegativeCompact((PyLongObject*)value_o)) {
+                            SWITCH_OP_DEOPT(STORE_SUBSCR);
+                        }
+                        Py_ssize_t index = ((PyLongObject*)sub)->long_value.ob_digit[0];
+                        Py_ssize_t byte = ((PyLongObject*)value_o)->long_value.ob_digit[0];
+                        if (PyByteArray_GET_SIZE(ba) <= index || byte > 255) {
+                            SWITCH_OP_DEOPT(STORE_SUBSCR);
+                        }
+                        STAT_INC(STORE_SUBSCR, hit);
+                        PyByteArray_AS_STRING(ba)[index] = (char)byte;
+                        _PyFrame_SetStackPointer(frame, stack_pointer);
+                        _PyFrame_StackPointerValidate(frame);
+                        _PyStackRef tmp = sub_st;
+                        sub_st = PyStackRef_NULL;
+                        stack_pointer[-1] = sub_st;
+                        PyStackRef_CLOSE(tmp);
+                        _PyFrame_StackPointerInvalidate(frame);
+                        assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                        _PyFrame_StackPointerValidate(frame);
+                        tmp = ba_st;
+                        ba_st = PyStackRef_NULL;
+                        stack_pointer[-2] = ba_st;
+                        PyStackRef_CLOSE(tmp);
+                        _PyFrame_StackPointerInvalidate(frame);
+                        assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                        _PyFrame_StackPointerValidate(frame);
+                        tmp = value;
+                        value = PyStackRef_NULL;
+                        stack_pointer[-3] = value;
+                        PyStackRef_CLOSE(tmp);
+                        _PyFrame_StackPointerInvalidate(frame);
+                        stack_pointer += -3;
+                        ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                    }
+                    DISPATCH();
+                }
+                case SWITCH_CASE_STORE_SUBSCR_LIST_INT_UNIQUE: {
+                    // The instruction is as long as its family's generic instruction.
+                    next_instr = this_instr + 1 + INLINE_CACHE_ENTRIES_STORE_SUBSCR;
+                    SWITCH_CASE_STATS(SWITCH_CASE_STORE_SUBSCR_LIST_INT_UNIQUE);
+                    static_assert(INLINE_CACHE_ENTRIES_STORE_SUBSCR == 1, "incorrect cache size");
+                    _PyStackRef value;
+                    _PyStackRef nos;
+                    _PyStackRef list_st;
+                    _PyStackRef sub_st;
+                    _PyStackRef ls;
+                    _PyStackRef ss;
+                    // _GUARD_TOS_INT
+                    {
+                        value = stack_pointer[-1];
+                        PyObject *value_o = PyStackRef_AsPyObjectBorrow(value);
+                        if (!_PyLong_CheckExactAndCompact(value_o)) {
+                            SWITCH_OP_DEOPT(STORE_SUBSCR);
+                        }
+                    }
+                    // _GUARD_NOS_LIST
+                    {
+                        nos = stack_pointer[-2];
+                        PyObject *o = PyStackRef_AsPyObjectBorrow(nos);
+                        if (!PyList_CheckExact(o)) {
+                            SWITCH_OP_DEOPT(STORE_SUBSCR);
+                        }
+                    }
+                    /* Skip 1 cache entry */
+                    // _STORE_SUBSCR_LIST_INT_UNIQUE
+                    {
+                        sub_st = value;
+                        list_st = nos;
+                        value = stack_pointer[-3];
+                        PyObject *sub = PyStackRef_AsPyObjectBorrow(sub_st);
+                        PyObject *list = PyStackRef_AsPyObjectBorrow(list_st);
+                        assert(PyLong_CheckExact(sub));
+                        assert(PyList_CheckExact(list));
+                        if (!_PyObject_IsUniquelyReferenced(list)) {
+                            SWITCH_OP_DEOPT(STORE_SUBSCR);
+                        }
+                        Py_ssize_t index = _PyLong_CompactValue((PyLongObject *)sub);
+                        Py_ssize_t len = PyList_GET_SIZE(list);
+                        if (index < 0) {
+                            index += len;
+                        }
+                        if (index < 0 || index >= len) {
+                            SWITCH_OP_DEOPT(STORE_SUBSCR);
+                        }
+                        STAT_INC(STORE_SUBSCR, hit);
+                        PyObject *old_value = PyList_GET_ITEM(list, index);
+                        FT_ATOMIC_STORE_PTR_RELEASE(_PyList_ITEMS(list)[index],
+                                        PyStackRef_AsPyObjectSteal(value));
+                        assert(old_value != NULL);
+                        ls = list_st;
+                        ss = sub_st;
+                        stack_pointer[-3] = ls;
+                        stack_pointer[-2] = ss;
+                        stack_pointer += -1;
+                        ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                        _PyFrame_SetStackPointer(frame, stack_pointer);
+                        _PyFrame_StackPointerValidate(frame);
+                        Py_DECREF(old_value);
+                        _PyFrame_StackPointerInvalidate(frame);
+                    }
+                    // _POP_TOP_INT
+                    {
+                        value = ss;
+                        assert(PyLong_CheckExact(PyStackRef_AsPyObjectBorrow(value)));
+                        PyStackRef_CLOSE_SPECIALIZED(value, _PyLong_ExactDealloc);
+                    }
+                    // _POP_TOP
+                    {
+                        value = ls;
+                        stack_pointer += -2;
+                        ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                        _PyFrame_SetStackPointer(frame, stack_pointer);
+                        _PyFrame_StackPointerValidate(frame);
+                        PyStackRef_XCLOSE(value);
+                        _PyFrame_StackPointerInvalidate(frame);
+                    }
+                    DISPATCH();
+                }
+                case SWITCH_CASE_TO_BOOL_SIZED: {
+                    // The instruction is as long as its family's generic instruction.
+                    next_instr = this_instr + 1 + INLINE_CACHE_ENTRIES_TO_BOOL;
+                    SWITCH_CASE_STATS(SWITCH_CASE_TO_BOOL_SIZED);
+                    static_assert(INLINE_CACHE_ENTRIES_TO_BOOL == 3, "incorrect cache size");
+                    _PyStackRef value;
+                    _PyStackRef res;
+                    /* Skip 1 cache entry */
+                    value = stack_pointer[-1];
+                    uint16_t kind = read_u16(&this_instr[2].cache);
+                    PyObject *value_o = PyStackRef_AsPyObjectBorrow(value);
+                    const _PyToBoolSizedDescr *d = &_PyToBoolSized_Table[kind];
+                    if (Py_TYPE(value_o) != d->type) {
+                        SWITCH_OP_DEOPT(TO_BOOL);
+                    }
+                    STAT_INC(TO_BOOL, hit);
+                    Py_ssize_t size = FT_ATOMIC_LOAD_SSIZE_RELAXED(
+                        *(Py_ssize_t *)((char *)value_o + d->offset));
+                    res = size ? PyStackRef_True : PyStackRef_False;
+                    stack_pointer[-1] = res;
+                    _PyFrame_SetStackPointer(frame, stack_pointer);
+                    _PyFrame_StackPointerValidate(frame);
+                    PyStackRef_CLOSE(value);
+                    _PyFrame_StackPointerInvalidate(frame);
+                    /* Skip 1 cache entry */
+                    DISPATCH();
+                }
+                case SWITCH_CASE_UNARY_NEGATIVE_INPLACE: {
+                    // The instruction is as long as its family's generic instruction.
+                    next_instr = this_instr + 1 + INLINE_CACHE_ENTRIES_UNARY_NEGATIVE;
+                    SWITCH_CASE_STATS(SWITCH_CASE_UNARY_NEGATIVE_INPLACE);
+                    static_assert(INLINE_CACHE_ENTRIES_UNARY_NEGATIVE == 2, "incorrect cache size");
+                    _PyStackRef value;
+                    _PyStackRef res;
+                    /* Skip 1 cache entry */
+                    value = stack_pointer[-1];
+                    uint16_t kind = read_u16(&this_instr[2].cache);
+                    (void)kind;
+                    assert(kind == UNARY_NEGATIVE_INPLACE_FLOAT);
+                    if (!PyStackRef_RefcountOnObject(value)) {
+                        SWITCH_OP_DEOPT(UNARY_NEGATIVE);
+                    }
+                    PyObject *val_o = PyStackRef_AsPyObjectBorrow(value);
+                    if (!PyFloat_CheckExact(val_o)) {
+                        SWITCH_OP_DEOPT(UNARY_NEGATIVE);
+                    }
+                    if (!BINARY_OP_INPLACE_IS_UNIQUE(val_o)) {
+                        SWITCH_OP_DEOPT(UNARY_NEGATIVE);
+                    }
+                    STAT_INC(UNARY_NEGATIVE, hit);
+                    ((PyFloatObject *)val_o)->ob_fval = -((PyFloatObject *)val_o)->ob_fval;
+                    res = value;
+                    stack_pointer[-1] = res;
+                    DISPATCH();
+                }
+                case SWITCH_CASE_UNPACK_SEQUENCE_STEAL_TUPLE: {
+                    // The instruction is as long as its family's generic instruction.
+                    next_instr = this_instr + 1 + INLINE_CACHE_ENTRIES_UNPACK_SEQUENCE;
+                    SWITCH_CASE_STATS(SWITCH_CASE_UNPACK_SEQUENCE_STEAL_TUPLE);
+                    static_assert(INLINE_CACHE_ENTRIES_UNPACK_SEQUENCE == 1, "incorrect cache size");
+                    _PyStackRef tos;
+                    _PyStackRef seq;
+                    _PyStackRef *values;
+                    // _GUARD_TOS_TUPLE
+                    {
+                        tos = stack_pointer[-1];
+                        PyObject *o = PyStackRef_AsPyObjectBorrow(tos);
+                        if (!PyTuple_CheckExact(o)) {
+                            SWITCH_OP_DEOPT(UNPACK_SEQUENCE);
+                        }
+                    }
+                    /* Skip 1 cache entry */
+                    // _UNPACK_SEQUENCE_STEAL_TUPLE
+                    {
+                        seq = tos;
+                        values = &stack_pointer[-1];
+                        PyObject *seq_o = PyStackRef_AsPyObjectBorrow(seq);
+                        assert(PyTuple_CheckExact(seq_o));
+                        if (PyTuple_GET_SIZE(seq_o) != oparg) {
+                            SWITCH_OP_DEOPT(UNPACK_SEQUENCE);
+                        }
+                        STAT_INC(UNPACK_SEQUENCE, hit);
+                        int owned = PyStackRef_RefcountOnObject(seq);
+                        seq_o = PyStackRef_AsPyObjectSteal(seq);
+                        PyObject **items = _PyTuple_ITEMS(seq_o);
+                        if (owned && BINARY_OP_INPLACE_IS_UNIQUE(seq_o)) {
+                            for (int i = oparg; --i >= 0; ) {
+                                *values++ = PyStackRef_FromPyObjectSteal(items[i]);
+                            }
+                            PyObject_GC_UnTrack(seq_o);
+                            _PyStolenTuple_Free(seq_o);
+                        }
+                        else {
+                            for (int i = oparg; --i >= 0; ) {
+                                *values++ = PyStackRef_FromPyObjectNew(items[i]);
+                            }
+                            if (owned) {
+                                stack_pointer += -1;
+                                ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                                _PyFrame_SetStackPointer(frame, stack_pointer);
+                                _PyFrame_StackPointerValidate(frame);
+                                Py_DECREF(seq_o);
+                                _PyFrame_StackPointerInvalidate(frame);
+                                stack_pointer += 1;
+                            }
+                        }
+                    }
+                    stack_pointer += -1 + oparg;
+                    ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                    DISPATCH();
+                }
+                case SWITCH_CASE_UNPACK_SEQUENCE_STEAL_TWO_TUPLE: {
+                    // The instruction is as long as its family's generic instruction.
+                    next_instr = this_instr + 1 + INLINE_CACHE_ENTRIES_UNPACK_SEQUENCE;
+                    SWITCH_CASE_STATS(SWITCH_CASE_UNPACK_SEQUENCE_STEAL_TWO_TUPLE);
+                    static_assert(INLINE_CACHE_ENTRIES_UNPACK_SEQUENCE == 1, "incorrect cache size");
+                    _PyStackRef tos;
+                    _PyStackRef seq;
+                    _PyStackRef val1;
+                    _PyStackRef val0;
+                    // _GUARD_TOS_TUPLE
+                    {
+                        tos = stack_pointer[-1];
+                        PyObject *o = PyStackRef_AsPyObjectBorrow(tos);
+                        if (!PyTuple_CheckExact(o)) {
+                            SWITCH_OP_DEOPT(UNPACK_SEQUENCE);
+                        }
+                    }
+                    /* Skip 1 cache entry */
+                    // _UNPACK_SEQUENCE_STEAL_TWO_TUPLE
+                    {
+                        seq = tos;
+                        assert(oparg == 2);
+                        PyObject *seq_o = PyStackRef_AsPyObjectBorrow(seq);
+                        assert(PyTuple_CheckExact(seq_o));
+                        if (PyTuple_GET_SIZE(seq_o) != 2) {
+                            SWITCH_OP_DEOPT(UNPACK_SEQUENCE);
+                        }
+                        STAT_INC(UNPACK_SEQUENCE, hit);
+                        int owned = PyStackRef_RefcountOnObject(seq);
+                        seq_o = PyStackRef_AsPyObjectSteal(seq);
+                        if (owned && BINARY_OP_INPLACE_IS_UNIQUE(seq_o)) {
+                            val0 = PyStackRef_FromPyObjectSteal(PyTuple_GET_ITEM(seq_o, 0));
+                            val1 = PyStackRef_FromPyObjectSteal(PyTuple_GET_ITEM(seq_o, 1));
+                            PyObject_GC_UnTrack(seq_o);
+                            _PyStolenTuple_Free(seq_o);
+                        }
+                        else {
+                            val0 = PyStackRef_FromPyObjectNew(PyTuple_GET_ITEM(seq_o, 0));
+                            val1 = PyStackRef_FromPyObjectNew(PyTuple_GET_ITEM(seq_o, 1));
+                            if (owned) {
+                                stack_pointer[-1] = val1;
+                                stack_pointer[0] = val0;
+                                stack_pointer += 1;
+                                ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                                _PyFrame_SetStackPointer(frame, stack_pointer);
+                                _PyFrame_StackPointerValidate(frame);
+                                Py_DECREF(seq_o);
+                                _PyFrame_StackPointerInvalidate(frame);
+                                stack_pointer += -1;
+                            }
+                        }
+                    }
+                    stack_pointer[-1] = val1;
+                    stack_pointer[0] = val0;
+                    stack_pointer += 1;
+                    ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                    DISPATCH();
+                }
+                default:
+                Py_UNREACHABLE();
+            }
+        }
+
         TARGET(TO_BOOL) {
             #if _Py_TAIL_CALL_INTERP
             int opcode = TO_BOOL;
@@ -13164,6 +15209,15 @@
             tracer->prev_state.instr_frame = frame;
             tracer->prev_state.instr_oparg = oparg;
             tracer->prev_state.instr_stacklevel = PyStackRef_IsNone(frame->f_executable) ? 2 : STACK_LEVEL();
+            if (opcode == SWITCH_OP) {
+                assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                _PyFrame_StackPointerValidate(frame);
+                FT_ATOMIC_STORE_UINT8_RELAXED(next_instr->op.code,
+                    _PySwitchOp_Deopt[_PySwitchOp_Case(next_instr)]);
+                _PyFrame_StackPointerInvalidate(frame);
+                SWITCH_OP_FENCE_RELEASE();
+                opcode = next_instr->op.code;
+            }
             if (_PyOpcode_Caches[_PyOpcode_Deopt[opcode]]
                 // Branch opcodes use the cache for branch history, not
                 // specialization counters.  Don't reset it.
@@ -13225,14 +15279,35 @@
             (void)(opcode);
             #endif
             frame->instr_ptr = next_instr;
-            next_instr += 1;
+            next_instr += 3;
             INSTRUCTION_STATS(UNARY_NEGATIVE);
+            PREDICTED_UNARY_NEGATIVE:;
+            _Py_CODEUNIT* const this_instr = next_instr - 3;
+            (void)this_instr;
             _PyStackRef value;
             _PyStackRef res;
             _PyStackRef v;
-            // _UNARY_NEGATIVE
+            // _SPECIALIZE_UNARY_NEGATIVE
             {
                 value = stack_pointer[-1];
+                uint16_t counter = read_u16(&this_instr[1].cache);
+                (void)counter;
+                #if ENABLE_SPECIALIZATION
+                if (ADAPTIVE_COUNTER_TRIGGERS(counter)) {
+                    next_instr = this_instr;
+                    _PyFrame_SetStackPointer(frame, stack_pointer);
+                    _PyFrame_StackPointerValidate(frame);
+                    _Py_Specialize_UnaryNegative(value, next_instr);
+                    _PyFrame_StackPointerInvalidate(frame);
+                    DISPATCH_SAME_OPARG();
+                }
+                OPCODE_DEFERRED_INC(UNARY_NEGATIVE);
+                ADVANCE_ADAPTIVE_COUNTER(this_instr[1].counter);
+                #endif  /* ENABLE_SPECIALIZATION */
+            }
+            /* Skip 1 cache entry */
+            // _UNARY_NEGATIVE
+            {
                 _PyFrame_SetStackPointer(frame, stack_pointer);
                 _PyFrame_StackPointerValidate(frame);
                 PyObject *res_o = PyNumber_Negative(PyStackRef_AsPyObjectBorrow(value));
@@ -13586,6 +15661,9 @@
             opcode = YIELD_VALUE;
             _PyStackRef value;
             _PyStackRef retval;
+            // _CHECK_LAZY_CORO
+            {
+            }
             // _MAKE_HEAP_SAFE
             {
                 value = stack_pointer[-1];
@@ -13596,7 +15674,6 @@
                 retval = value;
                 assert(frame->owner != FRAME_OWNED_BY_INTERPRETER);
                 frame->instr_ptr++;
-                PyGenObject *gen = _PyGen_GetGeneratorFromFrame(frame);
                 assert(FRAME_SUSPENDED_YIELD_FROM == FRAME_SUSPENDED + 1);
                 assert(oparg == 0 || oparg == 1);
                 _PyStackRef temp = retval;
@@ -13605,29 +15682,41 @@
                 _PyFrame_SetStackPointer(frame, stack_pointer);
                 _PyFrame_StackPointerValidate(frame);
                 DTRACE_FUNCTION_RETURN();
-                tstate->exc_info = gen->gi_exc_state.previous_item;
-                gen->gi_exc_state.previous_item = NULL;
-                _Py_LeaveRecursiveCallPy(tstate);
-                _PyInterpreterFrame *gen_frame = frame;
-                _PyThreadState_UpdateLastProfiledFrame(tstate, gen_frame, gen_frame->previous);
-                frame = tstate->current_frame = frame->previous;
-                gen_frame->previous = NULL;
-                ((_PyThreadStateImpl *)tstate)->generator_return_kind = GENERATOR_YIELD;
-                FT_ATOMIC_STORE_INT8_RELEASE(gen->gi_frame_state, FRAME_SUSPENDED + oparg);
+                int offset = 1 + INLINE_CACHE_ENTRIES_SEND;
+                if (frame->owner == FRAME_OWNED_BY_LAZY_CORO) {
+                    assert(oparg == 1);
+                    frame = _PyEval_SuspendLazyCoro(tstate, frame);
+                    offset = 0;
+                }
+                else {
+                    PyGenObject *gen = _PyGen_GetGeneratorFromFrame(frame);
+                    tstate->exc_info = gen->gi_exc_state.previous_item;
+                    gen->gi_exc_state.previous_item = NULL;
+                    _Py_LeaveRecursiveCallPy(tstate);
+                    _PyInterpreterFrame *gen_frame = frame;
+                    _PyThreadState_UpdateLastProfiledFrame(tstate, gen_frame, gen_frame->previous);
+                    frame = tstate->current_frame = frame->previous;
+                    gen_frame->previous = NULL;
+                    ((_PyThreadStateImpl *)tstate)->generator_return_kind = GENERATOR_YIELD;
+                    FT_ATOMIC_STORE_INT8_RELEASE(gen->gi_frame_state, FRAME_SUSPENDED + oparg);
+                }
                 assert(INLINE_CACHE_ENTRIES_SEND == INLINE_CACHE_ENTRIES_FOR_ITER);
                 #if TIER_ONE && defined(Py_DEBUG)
                 if (!PyStackRef_IsNone(frame->f_executable)) {
                     Py_ssize_t i = frame->instr_ptr - _PyFrame_GetBytecode(frame);
                     assert(i >= 0 && i <= INT_MAX);
                     int opcode = _Py_GetBaseCodeUnit(_PyFrame_GetCode(frame), (int)i).op.code;
-                    assert(opcode == SEND || opcode == FOR_ITER);
+                    assert(offset == 0 ? opcode == GET_AWAITABLE
+                    : (opcode == SEND || opcode == FOR_ITER));
                 }
                 #endif
                 stack_pointer = _PyFrame_GetStackPointer(frame);
                 _PyFrame_StackPointerInvalidate(frame);
-                LOAD_IP(1 + INLINE_CACHE_ENTRIES_SEND);
+                LOAD_IP(offset);
                 value = temp;
-                LLTRACE_RESUME_FRAME();
+                if (offset != 0) {
+                    LLTRACE_RESUME_FRAME();
+                }
             }
             stack_pointer[0] = value;
             stack_pointer += 1;
@@ -13798,6 +15887,17 @@ JUMP_TO_LABEL(error);
             next_instr = frame->instr_ptr;
             stack_pointer = _PyFrame_GetStackPointer(frame);
             _PyFrame_StackPointerInvalidate(frame);
+            if (next_instr->op.code == SWITCH_OP &&
+                _PySwitchOp_Case(next_instr) == SWITCH_CASE_FOR_ITER_MAP &&
+                _PyErr_ExceptionMatches(tstate, PyExc_StopIteration))
+            {
+                assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                _PyFrame_StackPointerValidate(frame);
+                _PyErr_Clear(tstate);
+                _PyFrame_StackPointerInvalidate(frame);
+                next_instr += 2 + INLINE_CACHE_ENTRIES_FOR_ITER + next_instr->op.arg;
+                DISPATCH();
+            }
             JUMP_TO_LABEL(error);
         }
 

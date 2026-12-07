@@ -191,6 +191,16 @@ _PyCode_Deinstrument(uint8_t opcode)
     return DE_INSTRUMENT[opcode];
 }
 
+/* GET_AWAITABLE after an awaited call is never instrumented,
+ * see IS_AWAITED_CALL(). */
+static inline bool
+is_awaited_call_get_awaitable(PyCodeObject *code, int i)
+{
+    _Py_CODEUNIT inst = _Py_GetBaseCodeUnit(code, i);
+    return inst.op.code == GET_AWAITABLE &&
+           (inst.op.arg & GET_AWAITABLE_AWAITED_CALL);
+}
+
 static inline bool
 is_instrumented(int opcode)
 {
@@ -574,6 +584,7 @@ sanity_check_instrumentation(PyCodeObject *code)
             opcode = _PyCode_GetOriginalOpcode(data->lines, i);
             CHECK(valid_opcode(opcode));
             CHECK(opcode != END_FOR);
+            CHECK(!is_awaited_call_get_awaitable(code, i));
             CHECK(opcode != RESUME);
             CHECK(opcode != RESUME_CHECK);
             CHECK(opcode != RESUME_CHECK_JIT);
@@ -633,6 +644,18 @@ sanity_check_instrumentation(PyCodeObject *code)
 
 #endif
 
+/* SWITCH_OP is a generic specialized instruction: its base opcode depends on
+   the case stored in its cache, which _PyOpcode_Deopt cannot express. */
+static inline int
+switch_op_deopt(_Py_CODEUNIT *src_instr, int opcode)
+{
+    if (opcode == SWITCH_OP) {
+        uint16_t cache = FT_ATOMIC_LOAD_UINT16_RELAXED(src_instr[1].cache);
+        return _PySwitchOp_Deopt[cache >> SWITCH_OP_CASE_SHIFT];
+    }
+    return opcode;
+}
+
 /* Get the underlying code unit, stripping instrumentation and ENTER_EXECUTOR */
 _Py_CODEUNIT
 _Py_GetBaseCodeUnit(PyCodeObject *code, int i)
@@ -642,13 +665,13 @@ _Py_GetBaseCodeUnit(PyCodeObject *code, int i)
         .cache = FT_ATOMIC_LOAD_UINT16_RELAXED(*(uint16_t *)src_instr)};
     int opcode = inst.op.code;
     if (opcode < MIN_INSTRUMENTED_OPCODE) {
-        inst.op.code = _PyOpcode_Deopt[opcode];
+        inst.op.code = switch_op_deopt(src_instr, _PyOpcode_Deopt[opcode]);
         assert(inst.op.code < MIN_SPECIALIZED_OPCODE);
         return inst;
     }
     if (opcode == ENTER_EXECUTOR) {
         _PyExecutorObject *exec = code->co_executors->executors[inst.op.arg];
-        opcode = _PyOpcode_Deopt[exec->vm_data.opcode];
+        opcode = switch_op_deopt(src_instr, _PyOpcode_Deopt[exec->vm_data.opcode]);
         inst.op.code = opcode;
         inst.op.arg = exec->vm_data.oparg;
         assert(inst.op.code < MIN_SPECIALIZED_OPCODE);
@@ -667,7 +690,7 @@ _Py_GetBaseCodeUnit(PyCodeObject *code, int i)
         inst.op.code = deinstrumented;
     }
     else {
-        inst.op.code = _PyOpcode_Deopt[opcode];
+        inst.op.code = switch_op_deopt(src_instr, _PyOpcode_Deopt[opcode]);
     }
     assert(inst.op.code < MIN_SPECIALIZED_OPCODE);
     return inst;
@@ -769,7 +792,7 @@ instrument(PyCodeObject *code, _Py_CODEUNIT *bytecode, _PyCoMonitoringData *moni
     }
     CHECK(opcode != 0);
     if (!is_instrumented(opcode)) {
-        int deopt = _PyOpcode_Deopt[opcode];
+        int deopt = switch_op_deopt(instr, _PyOpcode_Deopt[opcode]);
         int instrumented = INSTRUMENTED_OPCODES[deopt];
         assert(instrumented);
         FT_ATOMIC_STORE_UINT8_RELAXED(*opcode_ptr, instrumented);
@@ -788,7 +811,12 @@ instrument_line(PyCodeObject *code, _Py_CODEUNIT *bytecode, _PyCoMonitoringData 
     if (opcode == INSTRUMENTED_LINE) {
         return;
     }
-    set_original_opcode(monitoring->lines, i, _PyOpcode_Deopt[opcode]);
+    /* Like other specialized instructions, SWITCH_OP is instrumented as its
+       generic instruction: INSTRUMENTED_LINE pauses the counter that holds
+       the case, and the instruction must not be able to overwrite the
+       instrumentation when it deoptimizes. */
+    set_original_opcode(monitoring->lines, i,
+                        switch_op_deopt(&bytecode[i], _PyOpcode_Deopt[opcode]));
     CHECK(get_line_delta(monitoring->lines, i) > NO_LINE);
     FT_ATOMIC_STORE_UINT8_RELAXED(*opcode_ptr, INSTRUMENTED_LINE);
 }
@@ -816,7 +844,7 @@ instrument_per_instruction(PyCodeObject *code, _Py_CODEUNIT *bytecode,
         assert(opcode != 0);
         assert(_PyOpcode_Deopt[opcode] != 0);
         assert(_PyOpcode_Deopt[opcode] != RESUME);
-        monitoring->per_instruction_opcodes[i] = _PyOpcode_Deopt[opcode];
+        monitoring->per_instruction_opcodes[i] = switch_op_deopt(instr, _PyOpcode_Deopt[opcode]);
     }
     assert(monitoring->per_instruction_opcodes[i] > 0);
     FT_ATOMIC_STORE_UINT8_RELAXED(*opcode_ptr, INSTRUMENTED_INSTRUCTION);
@@ -1353,8 +1381,13 @@ _Py_call_instrumentation_line(PyThreadState *tstate, _PyInterpreterFrame* frame,
         int prev_opcode = bytecode[prev_index].op.code;
         /* RESUME and INSTRUMENTED_RESUME are needed for the operation of
             * instrumentation, so must never be hidden by an INSTRUMENTED_LINE.
+            * GET_AWAITABLE after an awaited call cannot start a line, so
+            * the SEND after it does.
             */
-        if (prev_opcode != RESUME && prev_opcode != INSTRUMENTED_RESUME) {
+        if (prev_opcode != RESUME && prev_opcode != INSTRUMENTED_RESUME &&
+            !(i == prev_index + 1 &&
+              is_awaited_call_get_awaitable(code, prev_index)))
+        {
             goto done;
         }
     }
@@ -1451,6 +1484,14 @@ _Py_call_instrumentation_instruction(PyThreadState *tstate, _PyInterpreterFrame*
     if (tstate->tracing) {
         return next_opcode;
     }
+    if (next_opcode == GET_AWAITABLE &&
+        (instr->op.arg & GET_AWAITABLE_AWAITED_CALL) &&
+        !PyStackRef_IsNull(frame->stackpointer[-2]))
+    {
+        /* Instrumented while a lazy coroutine ran: its outcome must reach
+         * GET_AWAITABLE before anything else runs. */
+        return next_opcode;
+    }
     assert(debug_check_sanity(tstate->interp, code));
     PyInterpreterState *interp = tstate->interp;
     uint8_t tools = instrumentation_data->per_instruction_tools != NULL ?
@@ -1516,7 +1557,7 @@ initialize_tools(PyCodeObject *code)
             opcode = DE_INSTRUMENT[opcode];
             assert(opcode != 0);
         }
-        opcode = _PyOpcode_Deopt[opcode];
+        opcode = switch_op_deopt(instr, _PyOpcode_Deopt[opcode]);
         if (opcode_has_event(opcode)) {
             if (instrumented) {
                 int8_t event;
@@ -1579,6 +1620,16 @@ initialize_lines(_PyCoLineInstrumentationData *line_data, PyCodeObject *code, in
                     * RESUME and POP_ITER must not be instrumented with INSTRUMENTED_LINE */
                     set_original_opcode(line_data, i, 0);
                     break;
+                case GET_AWAITABLE:
+                    if (is_awaited_call_get_awaitable(code, i)) {
+                        /* GET_AWAITABLE after an awaited call must not be
+                        * instrumented with INSTRUMENTED_LINE, as no events may
+                        * fire before it handles a lazy coroutine.
+                        * The SEND after it starts the line of the await. */
+                        set_original_opcode(line_data, i, 0);
+                        break;
+                    }
+                    _Py_FALLTHROUGH;
                 default:
                     /* Set original_opcode to the opcode iff the instruction
                     * starts a line, and thus should be instrumented.
@@ -1644,7 +1695,9 @@ initialize_lines(_PyCoLineInstrumentationData *line_data, PyCodeObject *code, in
         assert(target >= 0);
         if (get_line_delta(line_data, target) != NO_LINE) {
             int opcode = _Py_GetBaseCodeUnit(code, target).op.code;
-            if (opcode != POP_ITER) {
+            if (opcode != POP_ITER &&
+                !is_awaited_call_get_awaitable(code, target))
+            {
                 set_original_opcode(line_data, target, opcode);
             }
         }
@@ -1799,7 +1852,8 @@ update_instrumentation_data(PyCodeObject *code, PyInterpreterState *interp)
             // we know what the original opcode was.
             for (int i = 0; i < code_len; i++) {
                 int opcode = _PyCode_CODE(code)[i].op.code;
-                code->_co_monitoring->per_instruction_opcodes[i] = _PyOpcode_Deopt[opcode];
+                code->_co_monitoring->per_instruction_opcodes[i] =
+                    switch_op_deopt(&_PyCode_CODE(code)[i], _PyOpcode_Deopt[opcode]);
             }
         }
         if (multitools && code->_co_monitoring->per_instruction_tools == NULL) {
@@ -1990,7 +2044,7 @@ instrument_all_executing_code_objects(PyInterpreterState *interp)
     _Py_FOR_EACH_TSTATE_BEGIN(interp, ts) {
         _PyInterpreterFrame *frame = ts->current_frame;
         while (frame) {
-            if (frame->owner < FRAME_OWNED_BY_INTERPRETER) {
+            if (frame->owner != FRAME_OWNED_BY_INTERPRETER) {
                 err = instrument_lock_held(_PyFrame_GetCode(frame), interp);
                 if (err) {
                     goto done;

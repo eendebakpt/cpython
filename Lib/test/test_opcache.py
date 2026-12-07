@@ -29,15 +29,26 @@ def have_dict_key_versions():
 
 
 class TestBase(unittest.TestCase):
+    @staticmethod
+    def _specialized_names(f):
+        # A specialization folded into SWITCH_OP shows up as SWITCH_OP with the
+        # case's name in the argrepr, e.g. "SWITCH_OP 0 [BINARY_OP_ADD_INT]".
+        names = set()
+        for instruction in dis.get_instructions(f, adaptive=True):
+            names.add(instruction.opname)
+            if instruction.opname == "SWITCH_OP":
+                names.add(instruction.argrepr.rsplit("[", 1)[-1].rstrip("]"))
+        return names
+
     def assert_specialized(self, f, opname):
-        instructions = dis.get_instructions(f, adaptive=True)
-        opnames = {instruction.opname for instruction in instructions}
-        self.assertIn(opname, opnames)
+        names = self._specialized_names(f)
+        # The free-threaded build specializes some operations on a container
+        # that nothing else references to a variant that takes no lock.
+        self.assertTrue(opname in names or opname + "_UNIQUE" in names,
+                        f"{opname!r} not found in {names}")
 
     def assert_no_opcode(self, f, opname):
-        instructions = dis.get_instructions(f, adaptive=True)
-        opnames = {instruction.opname for instruction in instructions}
-        self.assertNotIn(opname, opnames)
+        self.assertNotIn(opname, self._specialized_names(f))
 
 
 class TestLoadSuperAttrCache(unittest.TestCase):
@@ -547,6 +558,135 @@ class TestCallCache(TestBase):
         # args
         MyClass.__init__.__code__ = count_args.__code__
         instantiate()
+
+    @requires_jit_disabled
+    @requires_specialization
+    def test_awaited_calls(self):
+        async def exact(x):
+            return sys._getframe().f_generator is None
+
+        async def general(x, y=None):
+            return sys._getframe().f_generator is None
+
+        class C:
+            async def exact(self, x):
+                return sys._getframe().f_generator is None
+
+            async def general(self, x, y=None):
+                return sys._getframe().f_generator is None
+
+        c = C()
+        bound_exact = c.exact
+        bound_general = c.general
+
+        async def outer():
+            return [
+                await exact(1),
+                await general(1),
+                await bound_exact(1),
+                await bound_general(1),
+                await exact(x=1),
+                await bound_exact(x=1),
+            ]
+
+        def run():
+            coro = outer()
+            try:
+                coro.send(None)
+            except StopIteration as exc:
+                return exc.value
+            self.fail("outer() suspended")
+
+        for _ in range(_testinternalcapi.SPECIALIZATION_THRESHOLD):
+            # All coroutines run without a coroutine object.
+            self.assertEqual(run(), [True] * 6)
+        for opname in ("CALL_PY_EXACT_ARGS_AWAITED",
+                       "CALL_PY_GENERAL_AWAITED",
+                       "CALL_BOUND_METHOD_EXACT_ARGS_AWAITED",
+                       "CALL_BOUND_METHOD_GENERAL_AWAITED",
+                       "CALL_KW_PY_AWAITED",
+                       "CALL_KW_BOUND_METHOD_AWAITED"):
+            self.assert_specialized(outer, opname)
+        self.assert_no_opcode(outer, "CALL_PY_EXACT_ARGS")
+        self.assertEqual(run(), [True] * 6)
+
+    @requires_jit_disabled
+    @requires_specialization
+    def test_awaited_non_coroutine_calls(self):
+        # Awaited calls of anything but a coroutine function get the same
+        # specializations as other calls.
+        class Ready:
+            def __init__(self, value):
+                self.value = value
+
+            def __await__(self):
+                return self.value
+                yield
+
+        ready = Ready(1)
+
+        def make_ready():
+            return ready
+
+        get_ready = [ready].__getitem__
+
+        async def outer():
+            return [
+                await Ready(1),
+                await make_ready(),
+                await get_ready(0),
+            ]
+
+        def run():
+            coro = outer()
+            try:
+                coro.send(None)
+            except StopIteration as exc:
+                return exc.value
+            self.fail("outer() suspended")
+
+        for _ in range(_testinternalcapi.SPECIALIZATION_THRESHOLD):
+            self.assertEqual(run(), [1, 1, 1])
+        for opname in ("CALL_ALLOC_AND_ENTER_INIT",
+                       "CALL_PY_EXACT_ARGS",
+                       "CALL_BUILTIN_O"):
+            self.assert_specialized(outer, opname)
+        self.assert_no_opcode(outer, "CALL_PY_EXACT_ARGS_AWAITED")
+        self.assertEqual(run(), [1, 1, 1])
+
+    @requires_jit_disabled
+    @requires_specialization
+    def test_call_genexpr(self):
+        # A generator expression that needs no closure is called without
+        # making a function for it.
+        def f(seq):
+            gen = (x * 2 for x in seq)
+            return gen, list(gen)
+
+        def check():
+            gen, values = f((1, 2, 3))
+            self.assertEqual(values, [2, 4, 6])
+            self.assertEqual(gen.__name__, "<genexpr>")
+            self.assertEqual(gen.__qualname__,
+                             f"{f.__qualname__}.<locals>.<genexpr>")
+            self.assertEqual(gen.gi_code.co_name, "<genexpr>")
+            with self.assertRaises(TypeError):
+                f(1)
+
+        self.assert_no_opcode(f, "MAKE_FUNCTION")
+        check()  # not specialized
+        for _ in range(_testinternalcapi.SPECIALIZATION_THRESHOLD):
+            check()
+        self.assert_specialized(f, "CALL_GENEXPR")
+        check()
+
+        # With a closure, the function is made.
+        def g(seq, n):
+            return list(x * n for x in seq)
+
+        for _ in range(_testinternalcapi.SPECIALIZATION_THRESHOLD):
+            self.assertEqual(g((1, 2, 3), 2), [2, 4, 6])
+        self.assert_no_opcode(g, "CALL_GENEXPR")
 
     @requires_jit_disabled
     @requires_specialization
@@ -1630,8 +1770,15 @@ class TestSpecializer(TestBase):
                 except StopIteration:
                     break
 
+        class Suspend:
+            def __await__(self):
+                yield
+
         class CM:
             async def __aenter__(self):
+                # Without suspending, it would run lazily and the SEND
+                # after it would be skipped.
+                await Suspend()
                 return self
 
             async def __aexit__(self, *exc):
@@ -2120,6 +2267,56 @@ class TestSpecializer(TestBase):
         for_iter_generator()
         self.assert_specialized(for_iter_generator, "FOR_ITER_GEN")
         self.assert_no_opcode(for_iter_generator, "FOR_ITER")
+
+    @cpython_only
+    @requires_specialization
+    def test_for_iter_map(self):
+        def double(x):
+            return 2 * x
+
+        def for_iter_map(func, seq):
+            res = []
+            for i in map(func, seq):
+                res.append(i)
+            return res
+
+        seq = list(range(100))
+        self.assertEqual(for_iter_map(double, seq), [2 * i for i in seq])
+        self.assert_specialized(for_iter_map, "FOR_ITER_MAP")
+        self.assert_no_opcode(for_iter_map, "FOR_ITER")
+
+        # StopIteration raised by the function ends the loop
+        def stop_at_5(x):
+            if x == 5:
+                raise StopIteration
+            return x
+        self.assertEqual(for_iter_map(stop_at_5, seq), [0, 1, 2, 3, 4])
+
+        # Other exceptions propagate
+        def fail_at_5(x):
+            if x == 5:
+                raise ValueError(x)
+            return x
+        with self.assertRaises(ValueError):
+            for_iter_map(fail_at_5, seq)
+        self.assert_specialized(for_iter_map, "FOR_ITER_MAP")
+
+        # The instruction falls back for anything but a Python function
+        self.assertEqual(for_iter_map(abs, seq), seq)
+        self.assertEqual(for_iter_map(double, seq), [2 * i for i in seq])
+
+        # map() with a C function or several iterables is not specialized
+        def for_iter_map_c():
+            for i in map(abs, seq):
+                pass
+        for_iter_map_c()
+        self.assert_no_opcode(for_iter_map_c, "FOR_ITER_MAP")
+
+        def for_iter_map_two():
+            for i in map(max, seq, seq):
+                pass
+        for_iter_map_two()
+        self.assert_no_opcode(for_iter_map_two, "FOR_ITER_MAP")
 
     @cpython_only
     @requires_specialization
