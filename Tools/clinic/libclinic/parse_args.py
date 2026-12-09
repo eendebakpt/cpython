@@ -957,14 +957,18 @@ class ParseArgsCodeGen:
         nargs: str,
         limited_capi: bool,
         fastcall: bool,
+        count: int | None = None,
     ) -> list[str] | None:
         """Emit per-parameter positional argument parsing.
+
+        count: Parse only the first count parameters (default: all).
 
         Returns the code snippets, or None if a converter doesn't support
         parse_arg (the caller must fall back to a tuple/stack parser).
         """
         parser_code: list[str] = []
-        for i, p in enumerate(self.parameters):
+        parameters = self.parameters[:count]
+        for i, p in enumerate(parameters):
             parsearg = p.converter.parse_arg(argname_fmt % i,
                                              p.get_displayname(i + 1),
                                              limited_capi=limited_capi)
@@ -985,7 +989,7 @@ class ParseArgsCodeGen:
                     """, indent=4))
             parser_code.append(libclinic.normalize_snippet(parsearg, indent=4))
 
-        if self.min_pos < len(self.parameters):
+        if self.min_pos < len(parameters):
             parser_code.append("skip_optional:")
         if self.varpos:
             parser_code.append(libclinic.normalize_snippet(
@@ -1601,14 +1605,16 @@ class ParseArgsCodeGen:
             """, indent=4)]
 
     def _vectorcall_positional(self, *,
-                               arity_checked: bool = False) -> list[str]:
+                               arity_checked: bool = False,
+                               count: int | None = None) -> list[str]:
         """Positional argument parsing for vectorcall.
 
         arity_checked: Already have a number of arguments check.
+        count: Parse only the first count parameters (default: all).
         """
         pos_code = self._parse_positional_args(
             argname_fmt='args[%d]', nargs='nargs', limited_capi=False,
-            fastcall=True)
+            fastcall=True, count=count)
         # Converter support was validated when @vectorcall was parsed.
         assert pos_code is not None
         if arity_checked:
@@ -1706,7 +1712,7 @@ class ParseArgsCodeGen:
         return "\n".join(part for part in parts if part)
 
     def parse_vectorcall_kw_required(self) -> None:
-        """Required keyword arguemnts; always delegate to helper."""
+        """Required keyword arguments or aliases; always delegate to helper."""
         parser_code = self._vectorcall_type_check()
         parser_code.append(self._vectorcall_delegate_to_helper(
             'kwnames ? PyTuple_GET_SIZE(kwnames) : 0'))
@@ -1722,17 +1728,20 @@ class ParseArgsCodeGen:
 
         Delegate to the helper if keywords present or if position count is out
         of range. Position count so the error messages match the non-vectorcall.
+        Keyword-only parameters keep their default values.
         """
-        assert not self.varpos
+        assert not self.min_kw_only
         checks = ['kwnames != NULL']
         if self.min_pos:
             checks.append(f"nargs < {self.min_pos}")
-        checks.append(f"nargs > {self.max_pos}")
+        if not self.varpos:
+            checks.append(f"nargs > {self.max_pos}")
 
         parser_code = self._vectorcall_type_check()
         parser_code.append(self._vectorcall_guarded_delegate(
             " || ".join(checks), 'kwnames ? PyTuple_GET_SIZE(kwnames) : 0'))
-        parser_code.extend(self._vectorcall_positional(arity_checked=True))
+        parser_code.extend(self._vectorcall_positional(
+            arity_checked=True, count=self.max_pos))
         self.vectorcall_body(*parser_code)
 
     def parse_vectorcall_no_args(self) -> None:
@@ -1764,7 +1773,8 @@ class ParseArgsCodeGen:
             self.parse_var_keyword(vectorcall=True)
         elif self.pos_only == len(self.parameters):
             self.parse_vectorcall_pos_only()
-        elif any(p.is_keyword_only() for p in self.parameters) or self.varpos:
+        elif self.min_kw_only or any(p.converter.alias_of is not None
+                                     for p in self.parameters):
             self.parse_vectorcall_kw_required()
         else:
             self.parse_vectorcall_pos_or_kw()

@@ -2639,10 +2639,9 @@ static PyTypeObject VcNewBase_Type = {
 };
 
 
-/* VcKwOnly: @vectorcall + keyword-only arg.
- * Exercises the no-kwnames==NULL-fast-path branch of the vectorcall codegen:
- * the vectorcall function delegates unconditionally to the helper because the
- * keyword-only parameter rules out the positional-only fast path. */
+/* VcKwOnly: @vectorcall + optional keyword-only arg.
+ * The vectorcall function parses the positional argument inline if no
+ * keywords are passed, and delegates to the helper otherwise. */
 
 /*[clinic input]
 class _testclinic.VcKwOnly "PyObject *" "&VcKwOnly_Type"
@@ -2702,6 +2701,75 @@ static PyType_Spec VcKwds_spec = {
     .basicsize = sizeof(PyObject),
     .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE,
     .slots = VcKwds_slots,
+};
+
+
+/* VcKwOnlyReq: @vectorcall + required keyword-only arg.  The vectorcall
+ * function always delegates to the helper.  __new__ returns the parsed
+ * arguments. */
+
+/*[clinic input]
+class _testclinic.VcKwOnlyReq "PyObject *" ""
+@classmethod
+@vectorcall
+_testclinic.VcKwOnlyReq.__new__ as vc_kwonly_req_new
+    a: object
+    *
+    b: object
+[clinic start generated code]*/
+
+static PyObject *
+vc_kwonly_req_new_impl(PyTypeObject *type, PyObject *a, PyObject *b)
+/*[clinic end generated code: output=b53fe30288d9b249 input=083272a7f50f843f]*/
+{
+    return pack_arguments_newref(2, a, b);
+}
+
+static PyType_Slot VcKwOnlyReq_slots[] = {
+    {Py_tp_new, vc_kwonly_req_new},
+    {Py_tp_vectorcall, vc_kwonly_req_vectorcall},
+    {0, NULL},
+};
+static PyType_Spec VcKwOnlyReq_spec = {
+    .name = "_testclinic.VcKwOnlyReq",
+    .basicsize = sizeof(PyObject),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE,
+    .slots = VcKwOnlyReq_slots,
+};
+
+
+/* VcVarPos: @vectorcall + *args + optional keyword-only arg.  __new__ returns
+ * the parsed arguments. */
+
+/*[clinic input]
+class _testclinic.VcVarPos "PyObject *" ""
+@classmethod
+@vectorcall
+_testclinic.VcVarPos.__new__ as vc_varpos_new
+    a: object
+    b: object = None
+    *args: tuple
+    c: object = None
+[clinic start generated code]*/
+
+static PyObject *
+vc_varpos_new_impl(PyTypeObject *type, PyObject *a, PyObject *b,
+                   PyObject *args, PyObject *c)
+/*[clinic end generated code: output=aa2ce98a752d3f48 input=5b32f6898a138404]*/
+{
+    return pack_arguments_newref(4, a, b, args, c);
+}
+
+static PyType_Slot VcVarPos_slots[] = {
+    {Py_tp_new, vc_varpos_new},
+    {Py_tp_vectorcall, vc_varpos_vectorcall},
+    {0, NULL},
+};
+static PyType_Spec VcVarPos_spec = {
+    .name = "_testclinic.VcVarPos",
+    .basicsize = sizeof(PyObject),
+    .flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE,
+    .slots = VcVarPos_slots,
 };
 
 
@@ -2931,7 +2999,7 @@ _testclinic_exec(PyObject *m)
         &HeapTestClass_spec,
         &DeprStarNew_spec, &DeprStarInit_spec, &DeprStarInitNoInline_spec,
         &DeprKwdNew_spec, &DeprKwdInit_spec, &DeprKwdInitNoInline_spec,
-        &VcInit_spec, &VcKwds_spec,
+        &VcInit_spec, &VcKwds_spec, &VcKwOnlyReq_spec, &VcVarPos_spec,
     };
     for (size_t i = 0; i < Py_ARRAY_LENGTH(heap_specs); i++) {
         PyObject *type = PyType_FromModuleAndSpec(m, heap_specs[i], NULL);

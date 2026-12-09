@@ -5841,8 +5841,8 @@ class VectorcallFunctionalTest(unittest.TestCase):
         self.assertIsInstance(obj, ac_tester.VcNewBase)
 
     def test_vc_kwonly(self):
-        # keyword-only 'b': vectorcall has no kwnames==NULL fast path,
-        # so every call goes through the helper.
+        # optional keyword-only 'b': the vectorcall parses 'a' inline if no
+        # keywords are passed, and goes through the helper otherwise.
         self.assertIsInstance(ac_tester.VcKwOnly(1), ac_tester.VcKwOnly)
         self.assertIsInstance(ac_tester.VcKwOnly(1, b=2), ac_tester.VcKwOnly)
         self.assertIsInstance(ac_tester.VcKwOnly(a=1, b=2), ac_tester.VcKwOnly)
@@ -5854,6 +5854,37 @@ class VectorcallFunctionalTest(unittest.TestCase):
     def test_vc_kwonly_missing_required(self):
         with self.assertRaises(TypeError):
             ac_tester.VcKwOnly()
+
+    def test_vc_kwonly_required(self):
+        # required keyword-only 'b': every call goes through the helper.
+        self.assertEqual(ac_tester.VcKwOnlyReq(1, b=2), (1, 2))
+        self.assertEqual(ac_tester.VcKwOnlyReq(a=1, b=2), (1, 2))
+        with self.assertRaises(TypeError):
+            ac_tester.VcKwOnlyReq(1)
+        with self.assertRaises(TypeError):
+            ac_tester.VcKwOnlyReq(1, 2)
+        with self.assertRaises(TypeError):
+            ac_tester.VcKwOnlyReq(b=2)
+
+    def test_vc_varpos(self):
+        # *args and optional keyword-only 'c': the vectorcall parses the
+        # positional arguments inline if no keywords are passed.
+        VcVarPos = ac_tester.VcVarPos
+        self.assertEqual(VcVarPos(1), (1, None, (), None))
+        self.assertEqual(VcVarPos(1, 2), (1, 2, (), None))
+        self.assertEqual(VcVarPos(1, 2, 3), (1, 2, (3,), None))
+        self.assertEqual(VcVarPos(1, 2, 3, 4), (1, 2, (3, 4), None))
+        self.assertEqual(VcVarPos(*range(100)),
+                         (0, 1, tuple(range(2, 100)), None))
+        self.assertEqual(VcVarPos(1, c=5), (1, None, (), 5))
+        self.assertEqual(VcVarPos(1, 2, 3, c=5), (1, 2, (3,), 5))
+        self.assertEqual(VcVarPos(a=1, b=2, c=5), (1, 2, (), 5))
+        with self.assertRaises(TypeError):
+            VcVarPos()
+        with self.assertRaises(TypeError):
+            VcVarPos(c=5)
+        with self.assertRaises(TypeError):
+            VcVarPos(1, d=5)
 
     def test_vc_kwds(self):
         with self.assertRaises(TypeError):

@@ -1651,14 +1651,25 @@ static PyObject *
 zip_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
+    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
+    PyObject * const *iterables;
+    Py_ssize_t iterables_length;
+    int strict = 0;
 
     assert(_PyType_CAST(type)->tp_new == zip_new);
     /* Make sure the type object is immutable: the generated
      * vectorcall doesn't deal e.g. with users reassigning __init__. */
     assert(PyType_HasFeature(_PyType_CAST(type), Py_TPFLAGS_IMMUTABLETYPE));
-    return zip_new_helper(_PyType_CAST(type), args, nargs,
-        kwnames ? PyTuple_GET_SIZE(kwnames) : 0,
-        NULL, kwnames);
+    if (kwnames != NULL) {
+        return zip_new_helper(_PyType_CAST(type), args, nargs,
+            kwnames ? PyTuple_GET_SIZE(kwnames) : 0,
+            NULL, kwnames);
+    }
+    iterables = args;
+    iterables_length = nargs;
+    return_value = zip_new_impl(_PyType_CAST(type), iterables, iterables_length, strict);
+
+    return return_value;
 }
-/*[clinic end generated code: output=a67fa5cf74c85d07 input=a9049054013a1b77]*/
+/*[clinic end generated code: output=a35e2ac71b135ff4 input=a9049054013a1b77]*/

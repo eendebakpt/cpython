@@ -110,15 +110,30 @@ static PyObject *
 batched_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
+    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
+    PyObject *iterable;
+    Py_ssize_t n;
+    int strict = 0;
 
     assert(_PyType_CAST(type)->tp_new == batched_new);
     /* Make sure the type object is immutable: the generated
      * vectorcall doesn't deal e.g. with users reassigning __init__. */
     assert(PyType_HasFeature(_PyType_CAST(type), Py_TPFLAGS_IMMUTABLETYPE));
-    return batched_new_helper(_PyType_CAST(type), args, nargs,
-        kwnames ? PyTuple_GET_SIZE(kwnames) : 0,
-        NULL, kwnames);
+    if (kwnames != NULL || nargs < 2 || nargs > 2) {
+        return batched_new_helper(_PyType_CAST(type), args, nargs,
+            kwnames ? PyTuple_GET_SIZE(kwnames) : 0,
+            NULL, kwnames);
+    }
+    iterable = args[0];
+    n = PyNumber_AsSsize_t(args[1], PyExc_OverflowError);
+    if (n == -1 && PyErr_Occurred()) {
+        goto exit;
+    }
+    return_value = batched_new_impl(_PyType_CAST(type), iterable, n, strict);
+
+exit:
+    return return_value;
 }
 
 PyDoc_STRVAR(pairwise_new__doc__,
@@ -1214,15 +1229,30 @@ static PyObject *
 itertools_accumulate_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
+    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
+    PyObject *iterable;
+    PyObject *binop = Py_None;
+    PyObject *initial = Py_None;
 
     assert(_PyType_CAST(type)->tp_new == itertools_accumulate);
     /* Make sure the type object is immutable: the generated
      * vectorcall doesn't deal e.g. with users reassigning __init__. */
     assert(PyType_HasFeature(_PyType_CAST(type), Py_TPFLAGS_IMMUTABLETYPE));
-    return itertools_accumulate_helper(_PyType_CAST(type), args, nargs,
-        kwnames ? PyTuple_GET_SIZE(kwnames) : 0,
-        NULL, kwnames);
+    if (kwnames != NULL || nargs < 1 || nargs > 2) {
+        return itertools_accumulate_helper(_PyType_CAST(type), args, nargs,
+            kwnames ? PyTuple_GET_SIZE(kwnames) : 0,
+            NULL, kwnames);
+    }
+    iterable = args[0];
+    if (nargs < 2) {
+        goto skip_optional;
+    }
+    binop = args[1];
+skip_optional:
+    return_value = itertools_accumulate_impl(_PyType_CAST(type), iterable, binop, initial);
+
+    return return_value;
 }
 
 static PyObject *
@@ -1529,4 +1559,4 @@ zip_longest_next(PyObject *self)
 
     return return_value;
 }
-/*[clinic end generated code: output=9236985828bf107f input=a9049054013a1b77]*/
+/*[clinic end generated code: output=4aae4db789076897 input=a9049054013a1b77]*/

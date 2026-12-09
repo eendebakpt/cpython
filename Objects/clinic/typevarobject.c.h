@@ -881,14 +881,31 @@ static PyObject *
 typealias_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
+    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
+    PyObject *name;
+    PyObject *value;
+    PyObject *type_params = NULL;
+    PyObject *qualname = NULL;
 
     assert(_PyType_CAST(type)->tp_new == typealias_new);
     /* Make sure the type object is immutable: the generated
      * vectorcall doesn't deal e.g. with users reassigning __init__. */
     assert(PyType_HasFeature(_PyType_CAST(type), Py_TPFLAGS_IMMUTABLETYPE));
-    return typealias_new_helper(_PyType_CAST(type), args, nargs,
-        kwnames ? PyTuple_GET_SIZE(kwnames) : 0,
-        NULL, kwnames);
+    if (kwnames != NULL || nargs < 2 || nargs > 2) {
+        return typealias_new_helper(_PyType_CAST(type), args, nargs,
+            kwnames ? PyTuple_GET_SIZE(kwnames) : 0,
+            NULL, kwnames);
+    }
+    if (!PyUnicode_Check(args[0])) {
+        _PyArg_BadArgument("TypeAliasType", "argument 'name'", "str", args[0]);
+        goto exit;
+    }
+    name = args[0];
+    value = args[1];
+    return_value = typealias_new_impl(_PyType_CAST(type), name, value, type_params, qualname);
+
+exit:
+    return return_value;
 }
-/*[clinic end generated code: output=7d4d841a5402ebbe input=a9049054013a1b77]*/
+/*[clinic end generated code: output=cc866b7af0d68829 input=a9049054013a1b77]*/
