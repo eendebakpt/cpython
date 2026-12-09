@@ -58,7 +58,6 @@ static PyObject *
 method_type_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject *function;
     PyObject *instance;
@@ -75,10 +74,10 @@ method_type_vectorcall(PyObject *type, PyObject *const *args,
     }
     function = args[0];
     instance = args[1];
-    return_value = method_type_new_impl(_PyType_CAST(type), function, instance);
+    return method_type_new_impl(_PyType_CAST(type), function, instance);
 
 exit:
-    return return_value;
+    return NULL;
 }
 
 PyDoc_STRVAR(instancemethod_new__doc__,
@@ -110,4 +109,4 @@ instancemethod_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
 exit:
     return return_value;
 }
-/*[clinic end generated code: output=fd5c214ee6e55e88 input=a9049054013a1b77]*/
+/*[clinic end generated code: output=429a2075d09de94f input=a9049054013a1b77]*/

@@ -1528,7 +1528,6 @@ static PyObject *
 itemgetter_type_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject * const *items;
     Py_ssize_t items_length;
@@ -1542,10 +1541,10 @@ itemgetter_type_vectorcall(PyObject *type, PyObject *const *args,
     }
     items = args;
     items_length = nargs;
-    return_value = itemgetter_type_new_impl(_PyType_CAST(type), items, items_length);
+    return itemgetter_type_new_impl(_PyType_CAST(type), items, items_length);
 
 exit:
-    return return_value;
+    return NULL;
 }
 
 static PyObject *
@@ -1576,7 +1575,6 @@ static PyObject *
 attrgetter_type_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject * const *attrs;
     Py_ssize_t attrs_length;
@@ -1590,9 +1588,9 @@ attrgetter_type_vectorcall(PyObject *type, PyObject *const *args,
     }
     attrs = args;
     attrs_length = nargs;
-    return_value = attrgetter_type_new_impl(_PyType_CAST(type), attrs, attrs_length);
+    return attrgetter_type_new_impl(_PyType_CAST(type), attrs, attrs_length);
 
 exit:
-    return return_value;
+    return NULL;
 }
-/*[clinic end generated code: output=5190f27b9386eccb input=a9049054013a1b77]*/
+/*[clinic end generated code: output=94724141b5882650 input=a9049054013a1b77]*/

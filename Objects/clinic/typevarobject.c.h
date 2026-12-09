@@ -279,7 +279,6 @@ static PyObject *
 paramspecargs_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject *origin;
 
@@ -293,9 +292,7 @@ paramspecargs_vectorcall(PyObject *type, PyObject *const *args,
             NULL, kwnames);
     }
     origin = args[0];
-    return_value = paramspecargs_new_impl(_PyType_CAST(type), origin);
-
-    return return_value;
+    return paramspecargs_new_impl(_PyType_CAST(type), origin);
 }
 
 PyDoc_STRVAR(paramspeckwargs_new__doc__,
@@ -368,7 +365,6 @@ static PyObject *
 paramspeckwargs_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject *origin;
 
@@ -382,9 +378,7 @@ paramspeckwargs_vectorcall(PyObject *type, PyObject *const *args,
             NULL, kwnames);
     }
     origin = args[0];
-    return_value = paramspeckwargs_new_impl(_PyType_CAST(type), origin);
-
-    return return_value;
+    return paramspeckwargs_new_impl(_PyType_CAST(type), origin);
 }
 
 PyDoc_STRVAR(paramspec_new__doc__,
@@ -881,7 +875,6 @@ static PyObject *
 typealias_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject *name;
     PyObject *value;
@@ -903,9 +896,9 @@ typealias_vectorcall(PyObject *type, PyObject *const *args,
     }
     name = args[0];
     value = args[1];
-    return_value = typealias_new_impl(_PyType_CAST(type), name, value, type_params, qualname);
+    return typealias_new_impl(_PyType_CAST(type), name, value, type_params, qualname);
 
 exit:
-    return return_value;
+    return NULL;
 }
-/*[clinic end generated code: output=cc866b7af0d68829 input=a9049054013a1b77]*/
+/*[clinic end generated code: output=668e557530589452 input=a9049054013a1b77]*/

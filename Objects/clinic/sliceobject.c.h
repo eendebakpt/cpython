@@ -44,7 +44,6 @@ static PyObject *
 slice_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject *start;
     PyObject *stop = NULL;
@@ -70,9 +69,9 @@ slice_vectorcall(PyObject *type, PyObject *const *args,
     }
     step = args[2];
 skip_optional:
-    return_value = slice_new_impl(_PyType_CAST(type), start, stop, step);
+    return slice_new_impl(_PyType_CAST(type), start, stop, step);
 
 exit:
-    return return_value;
+    return NULL;
 }
-/*[clinic end generated code: output=62159046029c6bdf input=a9049054013a1b77]*/
+/*[clinic end generated code: output=22492009dbb77096 input=a9049054013a1b77]*/

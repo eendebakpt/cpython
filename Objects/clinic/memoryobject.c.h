@@ -79,7 +79,6 @@ static PyObject *
 memoryview_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject *object;
 
@@ -93,9 +92,7 @@ memoryview_vectorcall(PyObject *type, PyObject *const *args,
             NULL, kwnames);
     }
     object = args[0];
-    return_value = memoryview_impl(_PyType_CAST(type), object);
-
-    return return_value;
+    return memoryview_impl(_PyType_CAST(type), object);
 }
 
 PyDoc_STRVAR(memoryview__from_flags__doc__,
@@ -579,4 +576,4 @@ skip_optional:
 exit:
     return return_value;
 }
-/*[clinic end generated code: output=8e067b740de80373 input=a9049054013a1b77]*/
+/*[clinic end generated code: output=de48a31fdb3014ea input=a9049054013a1b77]*/

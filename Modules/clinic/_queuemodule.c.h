@@ -42,7 +42,6 @@ static PyObject *
 simplequeue_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
 
     assert(_PyType_CAST(type)->tp_new == simplequeue_new);
@@ -53,10 +52,10 @@ simplequeue_vectorcall(PyObject *type, PyObject *const *args,
         !_PyArg_NoKwnames("SimpleQueue", kwnames)) {
         goto exit;
     }
-    return_value = simplequeue_new_impl(_PyType_CAST(type));
+    return simplequeue_new_impl(_PyType_CAST(type));
 
 exit:
-    return return_value;
+    return NULL;
 }
 
 PyDoc_STRVAR(_queue_SimpleQueue_put__doc__,
@@ -411,4 +410,4 @@ _queue_SimpleQueue___sizeof__(PyObject *self, PyObject *Py_UNUSED(ignored))
 exit:
     return return_value;
 }
-/*[clinic end generated code: output=ab7862d3ec0c03c4 input=a9049054013a1b77]*/
+/*[clinic end generated code: output=baefa76b677706c8 input=a9049054013a1b77]*/

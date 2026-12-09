@@ -110,7 +110,6 @@ static PyObject *
 batched_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject *iterable;
     Py_ssize_t n;
@@ -130,10 +129,10 @@ batched_vectorcall(PyObject *type, PyObject *const *args,
     if (n == -1 && PyErr_Occurred()) {
         goto exit;
     }
-    return_value = batched_new_impl(_PyType_CAST(type), iterable, n, strict);
+    return batched_new_impl(_PyType_CAST(type), iterable, n, strict);
 
 exit:
-    return return_value;
+    return NULL;
 }
 
 PyDoc_STRVAR(pairwise_new__doc__,
@@ -172,7 +171,6 @@ static PyObject *
 pairwise_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject *iterable;
 
@@ -187,10 +185,10 @@ pairwise_vectorcall(PyObject *type, PyObject *const *args,
         goto exit;
     }
     iterable = args[0];
-    return_value = pairwise_new_impl(_PyType_CAST(type), iterable);
+    return pairwise_new_impl(_PyType_CAST(type), iterable);
 
 exit:
-    return return_value;
+    return NULL;
 }
 
 PyDoc_STRVAR(itertools_groupby__doc__,
@@ -277,7 +275,6 @@ static PyObject *
 itertools_groupby_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject *it;
     PyObject *keyfunc = Py_None;
@@ -297,9 +294,7 @@ itertools_groupby_vectorcall(PyObject *type, PyObject *const *args,
     }
     keyfunc = args[1];
 skip_optional:
-    return_value = itertools_groupby_impl(_PyType_CAST(type), it, keyfunc);
-
-    return return_value;
+    return itertools_groupby_impl(_PyType_CAST(type), it, keyfunc);
 }
 
 static PyObject *
@@ -376,7 +371,6 @@ static PyObject *
 itertools_teedataobject_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject *it;
     PyObject *values;
@@ -399,10 +393,10 @@ itertools_teedataobject_vectorcall(PyObject *type, PyObject *const *args,
     }
     values = args[1];
     next = args[2];
-    return_value = itertools_teedataobject_impl(_PyType_CAST(type), it, values, next);
+    return itertools_teedataobject_impl(_PyType_CAST(type), it, values, next);
 
 exit:
-    return return_value;
+    return NULL;
 }
 
 PyDoc_STRVAR(itertools__tee__doc__,
@@ -511,7 +505,6 @@ static PyObject *
 itertools_cycle_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject *iterable;
 
@@ -526,10 +519,10 @@ itertools_cycle_vectorcall(PyObject *type, PyObject *const *args,
         goto exit;
     }
     iterable = args[0];
-    return_value = itertools_cycle_impl(_PyType_CAST(type), iterable);
+    return itertools_cycle_impl(_PyType_CAST(type), iterable);
 
 exit:
-    return return_value;
+    return NULL;
 }
 
 PyDoc_STRVAR(itertools_dropwhile__doc__,
@@ -570,7 +563,6 @@ static PyObject *
 itertools_dropwhile_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject *func;
     PyObject *seq;
@@ -587,10 +579,10 @@ itertools_dropwhile_vectorcall(PyObject *type, PyObject *const *args,
     }
     func = args[0];
     seq = args[1];
-    return_value = itertools_dropwhile_impl(_PyType_CAST(type), func, seq);
+    return itertools_dropwhile_impl(_PyType_CAST(type), func, seq);
 
 exit:
-    return return_value;
+    return NULL;
 }
 
 PyDoc_STRVAR(itertools_takewhile__doc__,
@@ -629,7 +621,6 @@ static PyObject *
 itertools_takewhile_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject *func;
     PyObject *seq;
@@ -646,10 +637,10 @@ itertools_takewhile_vectorcall(PyObject *type, PyObject *const *args,
     }
     func = args[0];
     seq = args[1];
-    return_value = itertools_takewhile_impl(_PyType_CAST(type), func, seq);
+    return itertools_takewhile_impl(_PyType_CAST(type), func, seq);
 
 exit:
-    return return_value;
+    return NULL;
 }
 
 PyDoc_STRVAR(itertools_starmap__doc__,
@@ -688,7 +679,6 @@ static PyObject *
 itertools_starmap_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject *func;
     PyObject *seq;
@@ -705,10 +695,10 @@ itertools_starmap_vectorcall(PyObject *type, PyObject *const *args,
     }
     func = args[0];
     seq = args[1];
-    return_value = itertools_starmap_impl(_PyType_CAST(type), func, seq);
+    return itertools_starmap_impl(_PyType_CAST(type), func, seq);
 
 exit:
-    return return_value;
+    return NULL;
 }
 
 PyDoc_STRVAR(itertools_chain_from_iterable__doc__,
@@ -846,7 +836,6 @@ static PyObject *
 itertools_combinations_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject *iterable;
     Py_ssize_t r;
@@ -870,10 +859,10 @@ itertools_combinations_vectorcall(PyObject *type, PyObject *const *args,
                             "r cannot be negative");
             goto exit;
         }
-    return_value = itertools_combinations_impl(_PyType_CAST(type), iterable, r);
+    return itertools_combinations_impl(_PyType_CAST(type), iterable, r);
 
 exit:
-    return return_value;
+    return NULL;
 }
 
 static PyObject *
@@ -975,7 +964,6 @@ static PyObject *
 itertools_combinations_with_replacement_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject *iterable;
     Py_ssize_t r;
@@ -999,10 +987,10 @@ itertools_combinations_with_replacement_vectorcall(PyObject *type, PyObject *con
                             "r cannot be negative");
             goto exit;
         }
-    return_value = itertools_combinations_with_replacement_impl(_PyType_CAST(type), iterable, r);
+    return itertools_combinations_with_replacement_impl(_PyType_CAST(type), iterable, r);
 
 exit:
-    return return_value;
+    return NULL;
 }
 
 static PyObject *
@@ -1100,7 +1088,6 @@ static PyObject *
 itertools_permutations_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject *iterable;
     PyObject *robj = Py_None;
@@ -1120,9 +1107,7 @@ itertools_permutations_vectorcall(PyObject *type, PyObject *const *args,
     }
     robj = args[1];
 skip_optional:
-    return_value = itertools_permutations_impl(_PyType_CAST(type), iterable, robj);
-
-    return return_value;
+    return itertools_permutations_impl(_PyType_CAST(type), iterable, robj);
 }
 
 static PyObject *
@@ -1229,7 +1214,6 @@ static PyObject *
 itertools_accumulate_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject *iterable;
     PyObject *binop = Py_None;
@@ -1250,9 +1234,7 @@ itertools_accumulate_vectorcall(PyObject *type, PyObject *const *args,
     }
     binop = args[1];
 skip_optional:
-    return_value = itertools_accumulate_impl(_PyType_CAST(type), iterable, binop, initial);
-
-    return return_value;
+    return itertools_accumulate_impl(_PyType_CAST(type), iterable, binop, initial);
 }
 
 static PyObject *
@@ -1345,7 +1327,6 @@ static PyObject *
 itertools_compress_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject *seq1;
     PyObject *seq2;
@@ -1361,9 +1342,7 @@ itertools_compress_vectorcall(PyObject *type, PyObject *const *args,
     }
     seq1 = args[0];
     seq2 = args[1];
-    return_value = itertools_compress_impl(_PyType_CAST(type), seq1, seq2);
-
-    return return_value;
+    return itertools_compress_impl(_PyType_CAST(type), seq1, seq2);
 }
 
 PyDoc_STRVAR(itertools_filterfalse__doc__,
@@ -1404,7 +1383,6 @@ static PyObject *
 itertools_filterfalse_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject *func;
     PyObject *seq;
@@ -1421,10 +1399,10 @@ itertools_filterfalse_vectorcall(PyObject *type, PyObject *const *args,
     }
     func = args[0];
     seq = args[1];
-    return_value = itertools_filterfalse_impl(_PyType_CAST(type), func, seq);
+    return itertools_filterfalse_impl(_PyType_CAST(type), func, seq);
 
 exit:
-    return return_value;
+    return NULL;
 }
 
 PyDoc_STRVAR(itertools_count__doc__,
@@ -1517,7 +1495,6 @@ static PyObject *
 itertools_count_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject *long_cnt = NULL;
     PyObject *long_step = NULL;
@@ -1540,9 +1517,7 @@ itertools_count_vectorcall(PyObject *type, PyObject *const *args,
     }
     long_step = args[1];
 skip_optional:
-    return_value = itertools_count_impl(_PyType_CAST(type), long_cnt, long_step);
-
-    return return_value;
+    return itertools_count_impl(_PyType_CAST(type), long_cnt, long_step);
 }
 
 static PyObject *
@@ -1559,4 +1534,4 @@ zip_longest_next(PyObject *self)
 
     return return_value;
 }
-/*[clinic end generated code: output=4aae4db789076897 input=a9049054013a1b77]*/
+/*[clinic end generated code: output=92616fd9198486de input=a9049054013a1b77]*/

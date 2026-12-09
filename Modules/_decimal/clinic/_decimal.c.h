@@ -906,7 +906,6 @@ static PyObject *
 dec_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject *value = NULL;
     PyObject *context = Py_None;
@@ -929,9 +928,7 @@ dec_vectorcall(PyObject *type, PyObject *const *args,
     }
     context = args[1];
 skip_optional:
-    return_value = dec_new_impl(_PyType_CAST(type), value, context);
-
-    return return_value;
+    return dec_new_impl(_PyType_CAST(type), value, context);
 }
 
 PyDoc_STRVAR(_decimal_Context_create_decimal__doc__,
@@ -6297,4 +6294,4 @@ exit:
 #ifndef _DECIMAL_CONTEXT_APPLY_METHODDEF
     #define _DECIMAL_CONTEXT_APPLY_METHODDEF
 #endif /* !defined(_DECIMAL_CONTEXT_APPLY_METHODDEF) */
-/*[clinic end generated code: output=c03dbb492658d47f input=a9049054013a1b77]*/
+/*[clinic end generated code: output=a70609b79156fdc8 input=a9049054013a1b77]*/

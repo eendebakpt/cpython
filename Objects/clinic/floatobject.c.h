@@ -245,7 +245,6 @@ static PyObject *
 float_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject *x = NULL;
 
@@ -264,10 +263,10 @@ float_vectorcall(PyObject *type, PyObject *const *args,
     }
     x = args[0];
 skip_optional:
-    return_value = float_new_impl(_PyType_CAST(type), x);
+    return float_new_impl(_PyType_CAST(type), x);
 
 exit:
-    return return_value;
+    return NULL;
 }
 
 PyDoc_STRVAR(float_from_number__doc__,
@@ -378,4 +377,4 @@ float___format__(PyObject *self, PyObject *arg)
 exit:
     return return_value;
 }
-/*[clinic end generated code: output=d1198594a76a4638 input=a9049054013a1b77]*/
+/*[clinic end generated code: output=b4813116c3becf1f input=a9049054013a1b77]*/

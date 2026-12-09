@@ -221,7 +221,6 @@ static PyObject *
 encoder_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject *markers;
     PyObject *defaultfn;
@@ -268,9 +267,9 @@ encoder_vectorcall(PyObject *type, PyObject *const *args,
     if (allow_nan < 0) {
         goto exit;
     }
-    return_value = encoder_new_impl(_PyType_CAST(type), markers, defaultfn, encoder, indent, key_separator, item_separator, sort_keys, skipkeys, allow_nan);
+    return encoder_new_impl(_PyType_CAST(type), markers, defaultfn, encoder, indent, key_separator, item_separator, sort_keys, skipkeys, allow_nan);
 
 exit:
-    return return_value;
+    return NULL;
 }
-/*[clinic end generated code: output=d988e409865fc8b0 input=a9049054013a1b77]*/
+/*[clinic end generated code: output=86535991cf3751b3 input=a9049054013a1b77]*/

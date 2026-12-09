@@ -33,7 +33,6 @@ static PyObject *
 template_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject * const *__clinic_args;
     Py_ssize_t args_length;
@@ -47,9 +46,9 @@ template_vectorcall(PyObject *type, PyObject *const *args,
     }
     __clinic_args = args;
     args_length = nargs;
-    return_value = template_new_impl(_PyType_CAST(type), __clinic_args, args_length);
+    return template_new_impl(_PyType_CAST(type), __clinic_args, args_length);
 
 exit:
-    return return_value;
+    return NULL;
 }
-/*[clinic end generated code: output=38d45f3b38a21517 input=a9049054013a1b77]*/
+/*[clinic end generated code: output=c3889ce91d22a8d6 input=a9049054013a1b77]*/

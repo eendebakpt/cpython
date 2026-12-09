@@ -83,7 +83,6 @@ static PyObject *
 sentinel_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject *name;
     PyObject *repr = Py_None;
@@ -102,9 +101,9 @@ sentinel_vectorcall(PyObject *type, PyObject *const *args,
         goto exit;
     }
     name = args[0];
-    return_value = sentinel_new_impl(_PyType_CAST(type), name, repr);
+    return sentinel_new_impl(_PyType_CAST(type), name, repr);
 
 exit:
-    return return_value;
+    return NULL;
 }
-/*[clinic end generated code: output=06523e45d661f3cd input=a9049054013a1b77]*/
+/*[clinic end generated code: output=36177ebd51abcb03 input=a9049054013a1b77]*/

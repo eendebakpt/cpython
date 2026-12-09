@@ -4951,7 +4951,6 @@ static PyObject *
 vc_plain_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject *a = Py_None;
 
@@ -4969,9 +4968,7 @@ vc_plain_vectorcall(PyObject *type, PyObject *const *args,
     }
     a = args[0];
 skip_optional:
-    return_value = vc_plain_new_impl(_PyType_CAST(type), a);
-
-    return return_value;
+    return vc_plain_new_impl(_PyType_CAST(type), a);
 }
 
 static int
@@ -5168,7 +5165,6 @@ static PyObject *
 vc_base_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject *a;
     PyObject *b = Py_None;
@@ -5188,9 +5184,7 @@ vc_base_vectorcall(PyObject *type, PyObject *const *args,
     }
     b = args[1];
 skip_optional:
-    return_value = vc_base_new_impl(_PyType_CAST(type), a, b);
-
-    return return_value;
+    return vc_base_new_impl(_PyType_CAST(type), a, b);
 }
 
 static PyObject *
@@ -5264,7 +5258,6 @@ static PyObject *
 vc_kwonly_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject *a;
     PyObject *b = Py_None;
@@ -5279,9 +5272,7 @@ vc_kwonly_vectorcall(PyObject *type, PyObject *const *args,
             NULL, kwnames);
     }
     a = args[0];
-    return_value = vc_kwonly_new_impl(_PyType_CAST(type), a, b);
-
-    return return_value;
+    return vc_kwonly_new_impl(_PyType_CAST(type), a, b);
 }
 
 static PyObject *
@@ -5559,4 +5550,4 @@ exit:
 
     return return_value;
 }
-/*[clinic end generated code: output=f2b293a9a90680a8 input=a9049054013a1b77]*/
+/*[clinic end generated code: output=1f0ef3ff7f7a842e input=a9049054013a1b77]*/

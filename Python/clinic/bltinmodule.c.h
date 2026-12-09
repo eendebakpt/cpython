@@ -317,7 +317,6 @@ static PyObject *
 filter_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject *func;
     PyObject *seq;
@@ -334,10 +333,10 @@ filter_vectorcall(PyObject *type, PyObject *const *args,
     }
     func = args[0];
     seq = args[1];
-    return_value = filter_new_impl(_PyType_CAST(type), func, seq);
+    return filter_new_impl(_PyType_CAST(type), func, seq);
 
 exit:
-    return return_value;
+    return NULL;
 }
 
 PyDoc_STRVAR(builtin_format__doc__,
@@ -1651,7 +1650,6 @@ static PyObject *
 zip_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject * const *iterables;
     Py_ssize_t iterables_length;
@@ -1668,8 +1666,6 @@ zip_vectorcall(PyObject *type, PyObject *const *args,
     }
     iterables = args;
     iterables_length = nargs;
-    return_value = zip_new_impl(_PyType_CAST(type), iterables, iterables_length, strict);
-
-    return return_value;
+    return zip_new_impl(_PyType_CAST(type), iterables, iterables_length, strict);
 }
-/*[clinic end generated code: output=a35e2ac71b135ff4 input=a9049054013a1b77]*/
+/*[clinic end generated code: output=fb3094785284a24f input=a9049054013a1b77]*/

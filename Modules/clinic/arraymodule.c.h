@@ -756,7 +756,6 @@ static PyObject *
 array_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     const char *s;
     PyObject *initial = NULL;
@@ -784,10 +783,10 @@ array_vectorcall(PyObject *type, PyObject *const *args,
     }
     initial = args[1];
 skip_optional:
-    return_value = array_new_impl(_PyType_CAST(type), s, initial);
+    return array_new_impl(_PyType_CAST(type), s, initial);
 
 exit:
-    return return_value;
+    return NULL;
 }
 
 PyDoc_STRVAR(array_arrayiterator___reduce____doc__,
@@ -833,4 +832,4 @@ array_arrayiterator___setstate__(PyObject *self, PyObject *state)
 
     return return_value;
 }
-/*[clinic end generated code: output=ce804ee72e207201 input=a9049054013a1b77]*/
+/*[clinic end generated code: output=7e4299a6beada239 input=a9049054013a1b77]*/

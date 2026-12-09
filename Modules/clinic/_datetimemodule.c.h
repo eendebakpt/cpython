@@ -132,7 +132,6 @@ static PyObject *
 delta_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject *days = NULL;
     PyObject *seconds = NULL;
@@ -180,9 +179,7 @@ delta_vectorcall(PyObject *type, PyObject *const *args,
     }
     weeks = args[6];
 skip_optional:
-    return_value = delta_new_impl(_PyType_CAST(type), days, seconds, microseconds, milliseconds, minutes, hours, weeks);
-
-    return return_value;
+    return delta_new_impl(_PyType_CAST(type), days, seconds, microseconds, milliseconds, minutes, hours, weeks);
 }
 
 PyDoc_STRVAR(datetime_date__doc__,
@@ -809,7 +806,6 @@ static PyObject *
 timezone_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject *offset;
     PyObject *name = NULL;
@@ -837,10 +833,10 @@ timezone_vectorcall(PyObject *type, PyObject *const *args,
     }
     name = args[1];
 skip_optional:
-    return_value = timezone_new_impl(_PyType_CAST(type), offset, name);
+    return timezone_new_impl(_PyType_CAST(type), offset, name);
 
 exit:
-    return return_value;
+    return NULL;
 }
 
 PyDoc_STRVAR(datetime_time__doc__,
@@ -2195,4 +2191,4 @@ datetime_datetime___reduce__(PyObject *self, PyObject *Py_UNUSED(ignored))
 {
     return datetime_datetime___reduce___impl((PyDateTime_DateTime *)self);
 }
-/*[clinic end generated code: output=380121f4e088e032 input=a9049054013a1b77]*/
+/*[clinic end generated code: output=f61b2fd081c963c4 input=a9049054013a1b77]*/

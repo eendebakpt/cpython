@@ -257,7 +257,6 @@ static PyObject *
 func_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyCodeObject *code;
     PyObject *globals;
@@ -302,10 +301,10 @@ func_vectorcall(PyObject *type, PyObject *const *args,
     }
     kwdefaults = args[5];
 skip_optional:
-    return_value = func_new_impl(_PyType_CAST(type), code, globals, name, defaults, closure, kwdefaults);
+    return func_new_impl(_PyType_CAST(type), code, globals, name, defaults, closure, kwdefaults);
 
 exit:
-    return return_value;
+    return NULL;
 }
 #define FUNCTION___ANNOTATE___GETSETDEF {"__annotate__", (getter)function___annotate___get, (setter)function___annotate___set, function___annotate____doc__},
 
@@ -313,4 +312,4 @@ exit:
 
 #define FUNCTION___TYPE_PARAMS___GETSETDEF {"__type_params__", (getter)function___type_params___get, (setter)function___type_params___set, function___type_params____doc__},
 
-/*[clinic end generated code: output=3cd73f64e8bd846e input=a9049054013a1b77]*/
+/*[clinic end generated code: output=618bf20786a454d8 input=a9049054013a1b77]*/

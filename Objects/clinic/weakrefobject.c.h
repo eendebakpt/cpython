@@ -65,7 +65,6 @@ static PyObject *
 weakref_ref_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject *object;
     PyObject *callback = NULL;
@@ -86,10 +85,10 @@ weakref_ref_vectorcall(PyObject *type, PyObject *const *args,
     }
     callback = args[1];
 skip_optional:
-    return_value = weakref_ref_new_impl(_PyType_CAST(type), object, callback);
+    return weakref_ref_new_impl(_PyType_CAST(type), object, callback);
 
 exit:
-    return return_value;
+    return NULL;
 }
 
 static int
@@ -123,4 +122,4 @@ skip_optional:
 exit:
     return return_value;
 }
-/*[clinic end generated code: output=774282aa1017bab5 input=a9049054013a1b77]*/
+/*[clinic end generated code: output=16d03f8a723d7c3a input=a9049054013a1b77]*/

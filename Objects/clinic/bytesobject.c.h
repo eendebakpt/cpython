@@ -1417,7 +1417,6 @@ static PyObject *
 bytes_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject *x = NULL;
     const char *encoding = NULL;
@@ -1459,9 +1458,9 @@ bytes_vectorcall(PyObject *type, PyObject *const *args,
         goto exit;
     }
 skip_optional:
-    return_value = bytes_new_impl(_PyType_CAST(type), x, encoding, errors);
+    return bytes_new_impl(_PyType_CAST(type), x, encoding, errors);
 
 exit:
-    return return_value;
+    return NULL;
 }
-/*[clinic end generated code: output=170e9b6af7c1d571 input=a9049054013a1b77]*/
+/*[clinic end generated code: output=7dc2edb429d89b3c input=a9049054013a1b77]*/

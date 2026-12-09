@@ -78,7 +78,6 @@ static PyObject *
 mappingproxy_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject *mapping;
 
@@ -92,9 +91,7 @@ mappingproxy_vectorcall(PyObject *type, PyObject *const *args,
             NULL, kwnames);
     }
     mapping = args[0];
-    return_value = mappingproxy_new_impl(_PyType_CAST(type), mapping);
-
-    return return_value;
+    return mappingproxy_new_impl(_PyType_CAST(type), mapping);
 }
 
 PyDoc_STRVAR(property___set_name____doc__,
@@ -316,4 +313,4 @@ skip_optional:
 exit:
     return return_value;
 }
-/*[clinic end generated code: output=cd59da11d2fc4f7c input=a9049054013a1b77]*/
+/*[clinic end generated code: output=50343efd356e6f40 input=a9049054013a1b77]*/

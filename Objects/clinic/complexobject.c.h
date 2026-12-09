@@ -191,7 +191,6 @@ static PyObject *
 complex_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject *real_pos = NULL;
     PyObject *imag_pos = NULL;
@@ -216,9 +215,7 @@ complex_vectorcall(PyObject *type, PyObject *const *args,
     }
     imag_pos = args[1];
 skip_optional:
-    return_value = complex_new_impl(_PyType_CAST(type), real_pos, imag_pos, r, i);
-
-    return return_value;
+    return complex_new_impl(_PyType_CAST(type), real_pos, imag_pos, r, i);
 }
 
 PyDoc_STRVAR(complex_from_number__doc__,
@@ -242,4 +239,4 @@ complex_from_number(PyObject *type, PyObject *number)
 
     return return_value;
 }
-/*[clinic end generated code: output=70d5a67ef6fdd1bc input=a9049054013a1b77]*/
+/*[clinic end generated code: output=3b377fa38a9e4add input=a9049054013a1b77]*/

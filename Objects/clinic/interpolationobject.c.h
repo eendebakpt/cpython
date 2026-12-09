@@ -105,7 +105,6 @@ static PyObject *
 interpolation_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject *value;
     PyObject *expression = &_Py_STR(empty);
@@ -145,9 +144,9 @@ interpolation_vectorcall(PyObject *type, PyObject *const *args,
     }
     format_spec = args[3];
 skip_optional:
-    return_value = interpolation_new_impl(_PyType_CAST(type), value, expression, conversion, format_spec);
+    return interpolation_new_impl(_PyType_CAST(type), value, expression, conversion, format_spec);
 
 exit:
-    return return_value;
+    return NULL;
 }
-/*[clinic end generated code: output=d07caaaa0e78ca15 input=a9049054013a1b77]*/
+/*[clinic end generated code: output=099e12cf4d46e097 input=a9049054013a1b77]*/

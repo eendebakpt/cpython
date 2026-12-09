@@ -38,7 +38,6 @@ static PyObject *
 picklebuf_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject *base;
 
@@ -53,9 +52,9 @@ picklebuf_vectorcall(PyObject *type, PyObject *const *args,
         goto exit;
     }
     base = args[0];
-    return_value = picklebuf_new_impl(_PyType_CAST(type), base);
+    return picklebuf_new_impl(_PyType_CAST(type), base);
 
 exit:
-    return return_value;
+    return NULL;
 }
-/*[clinic end generated code: output=4c32a9c4ea5b9bfe input=a9049054013a1b77]*/
+/*[clinic end generated code: output=434a5f0ab07c6e42 input=a9049054013a1b77]*/

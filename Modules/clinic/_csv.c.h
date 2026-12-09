@@ -138,7 +138,6 @@ static PyObject *
 dialect_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject *dialect = NULL;
     PyObject *delimiter = NULL;
@@ -196,9 +195,7 @@ dialect_vectorcall(PyObject *type, PyObject *const *args,
     }
     strict = args[8];
 skip_optional:
-    return_value = dialect_new_impl(_PyType_CAST(type), dialect, delimiter, doublequote, escapechar, lineterminator, quotechar, quoting, skipinitialspace, strict);
-
-    return return_value;
+    return dialect_new_impl(_PyType_CAST(type), dialect, delimiter, doublequote, escapechar, lineterminator, quotechar, quoting, skipinitialspace, strict);
 }
 
 PyDoc_STRVAR(_csv_Dialect___reduce____doc__,
@@ -613,4 +610,4 @@ skip_optional_pos:
 exit:
     return return_value;
 }
-/*[clinic end generated code: output=4a49cb8db37d0d1a input=a9049054013a1b77]*/
+/*[clinic end generated code: output=748d541730b2a7dd input=a9049054013a1b77]*/

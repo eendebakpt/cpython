@@ -46,7 +46,6 @@ static PyObject *
 bool_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject *x = Py_False;
 
@@ -65,9 +64,9 @@ bool_vectorcall(PyObject *type, PyObject *const *args,
     }
     x = args[0];
 skip_optional:
-    return_value = bool_new_impl(_PyType_CAST(type), x);
+    return bool_new_impl(_PyType_CAST(type), x);
 
 exit:
-    return return_value;
+    return NULL;
 }
-/*[clinic end generated code: output=c7be32f9d1f3e07a input=a9049054013a1b77]*/
+/*[clinic end generated code: output=a2db67def6fb73db input=a9049054013a1b77]*/

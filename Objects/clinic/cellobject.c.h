@@ -47,7 +47,6 @@ static PyObject *
 cell_vectorcall(PyObject *type, PyObject *const *args,
     size_t nargsf, PyObject *kwnames)
 {
-    PyObject *return_value = NULL;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     PyObject *contents = NULL;
 
@@ -66,9 +65,9 @@ cell_vectorcall(PyObject *type, PyObject *const *args,
     }
     contents = args[0];
 skip_optional:
-    return_value = cell_new_impl(_PyType_CAST(type), contents);
+    return cell_new_impl(_PyType_CAST(type), contents);
 
 exit:
-    return return_value;
+    return NULL;
 }
-/*[clinic end generated code: output=687470647f1a75f8 input=a9049054013a1b77]*/
+/*[clinic end generated code: output=d8862646a3fd7adf input=a9049054013a1b77]*/
