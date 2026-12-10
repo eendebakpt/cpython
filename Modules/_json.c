@@ -159,6 +159,11 @@ ascii_escape_unichar(Py_UCS4 c, unsigned char *output, Py_ssize_t chars)
     return chars;
 }
 
+/* A character is escaped to at most 12 characters, so the size of an escaped
+   string can only overflow if Py_ssize_t is 32 bits wide: a string of
+   PY_SSIZE_T_MAX / 12 characters does not fit in a 64-bit address space. */
+#define ESCAPE_SIZE_CAN_OVERFLOW (SIZEOF_SIZE_T < 8)
+
 static Py_ssize_t
 ascii_escape_size(const void *input, int kind, Py_ssize_t input_chars)
 {
@@ -181,7 +186,7 @@ ascii_escape_size(const void *input, int kind, Py_ssize_t input_chars)
                 d = c >= 0x10000 ? 12 : 6;
             }
         }
-        if (output_size > PY_SSIZE_T_MAX - d) {
+        if (ESCAPE_SIZE_CAN_OVERFLOW && output_size > PY_SSIZE_T_MAX - d) {
             PyErr_SetString(PyExc_OverflowError, "string is too long to escape");
             return -1;
         }
@@ -297,7 +302,7 @@ escape_size(const void *input, int kind, Py_ssize_t input_chars)
             else
                 d = 1;
         }
-        if (output_size > PY_SSIZE_T_MAX - d) {
+        if (ESCAPE_SIZE_CAN_OVERFLOW && output_size > PY_SSIZE_T_MAX - d) {
             PyErr_SetString(PyExc_OverflowError, "string is too long to escape");
             return -1;
         }
