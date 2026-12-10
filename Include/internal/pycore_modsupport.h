@@ -90,7 +90,8 @@ PyAPI_FUNC(PyObject * const *) _PyArg_UnpackKeywords(
 // Fast path of _PyArg_UnpackKeywords() for calls without keyword arguments:
 // the positional arguments are used in place. The result is never NULL
 // on the fast path, so the caller's check of the result is optimized away.
-static inline PyObject * const *
+// Always inline: most arguments are compile-time constants at the call site.
+static inline Py_ALWAYS_INLINE PyObject * const *
 _PyArg_UnpackKeywordsFast(
     PyObject *const *args,
     Py_ssize_t nargs,
