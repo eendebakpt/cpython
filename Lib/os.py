@@ -235,11 +235,22 @@ def makedirs(name, mode=0o777, exist_ok=False, *, parent_mode=None):
     default permissions (respecting umask).  This is recursive.
 
     """
-    head, tail = path.split(name)
-    if exist_ok and path.isdir(name):
-        # Fast path: checking for an existing directory is much cheaper
-        # than a failing mkdir(), in particular on Windows.
+    # Try to create the leaf directory first: in the common cases (the
+    # directory already exists or only the leaf is missing) this avoids
+    # checking the parent directory.
+    try:
+        mkdir(name, mode)
         return
+    except FileNotFoundError:
+        # A parent directory is missing: create the intermediate ones below.
+        pass
+    except OSError:
+        # Cannot rely on checking for EEXIST, since the operating system
+        # could give priority to other errors like EACCES or EROFS
+        if not exist_ok or not path.isdir(name):
+            raise
+        return
+    head, tail = path.split(name)
     if not tail:
         head, tail = path.split(head)
     if head and tail and not path.exists(head):
