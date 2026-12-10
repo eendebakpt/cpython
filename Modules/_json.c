@@ -159,11 +159,39 @@ ascii_escape_unichar(Py_UCS4 c, unsigned char *output, Py_ssize_t chars)
     return chars;
 }
 
+/* The size of an escaped string is computed by summing the output size of
+   each character. Checking that sum for overflow on every character prevents
+   the compiler from vectorizing the loop. If Py_ssize_t is at least 64 bits
+   wide, a single check of the input length against the worst-case expansion
+   is done up front instead: a string that long cannot exist anyway. */
+#if SIZEOF_SIZE_T >= 8
+#  define ESCAPE_SIZE_CHECK_PER_CHAR 0
+#else
+#  define ESCAPE_SIZE_CHECK_PER_CHAR 1
+#endif
+
+/* Maximum number of output characters for one input character */
+#define ASCII_ESCAPE_MAX_EXPANSION 12
+#define ESCAPE_MAX_EXPANSION 6
+
+static Py_ssize_t
+escape_size_overflow(void)
+{
+    PyErr_SetString(PyExc_OverflowError, "string is too long to escape");
+    return -1;
+}
+
 static Py_ssize_t
 ascii_escape_size(const void *input, int kind, Py_ssize_t input_chars)
 {
     Py_ssize_t i;
     Py_ssize_t output_size;
+
+    if (!ESCAPE_SIZE_CHECK_PER_CHAR
+        && input_chars > (PY_SSIZE_T_MAX - 2) / ASCII_ESCAPE_MAX_EXPANSION)
+    {
+        return escape_size_overflow();
+    }
 
     /* Compute the output size */
     for (i = 0, output_size = 2; i < input_chars; i++) {
@@ -181,9 +209,8 @@ ascii_escape_size(const void *input, int kind, Py_ssize_t input_chars)
                 d = c >= 0x10000 ? 12 : 6;
             }
         }
-        if (output_size > PY_SSIZE_T_MAX - d) {
-            PyErr_SetString(PyExc_OverflowError, "string is too long to escape");
-            return -1;
+        if (ESCAPE_SIZE_CHECK_PER_CHAR && output_size > PY_SSIZE_T_MAX - d) {
+            return escape_size_overflow();
         }
         output_size += d;
     }
@@ -282,6 +309,12 @@ escape_size(const void *input, int kind, Py_ssize_t input_chars)
     Py_ssize_t i;
     Py_ssize_t output_size;
 
+    if (!ESCAPE_SIZE_CHECK_PER_CHAR
+        && input_chars > (PY_SSIZE_T_MAX - 2) / ESCAPE_MAX_EXPANSION)
+    {
+        return escape_size_overflow();
+    }
+
     /* Compute the output size */
     for (i = 0, output_size = 2; i < input_chars; i++) {
         Py_UCS4 c = PyUnicode_READ(kind, input, i);
@@ -297,9 +330,8 @@ escape_size(const void *input, int kind, Py_ssize_t input_chars)
             else
                 d = 1;
         }
-        if (output_size > PY_SSIZE_T_MAX - d) {
-            PyErr_SetString(PyExc_OverflowError, "string is too long to escape");
-            return -1;
+        if (ESCAPE_SIZE_CHECK_PER_CHAR && output_size > PY_SSIZE_T_MAX - d) {
+            return escape_size_overflow();
         }
         output_size += d;
     }
