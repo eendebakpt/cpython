@@ -86,27 +86,41 @@ PyAPI_FUNC(PyObject * const *) _PyArg_UnpackKeywords(
     int minkw,
     int varpos,
     PyObject **buf);
-// The fast path of _PyArg_UnpackKeywords() returns the argument array as is.
-// Tell the compiler it is not NULL, so the caller's check of the result can
-// be omitted.
-static inline PyObject * const *
-_PyArg_NonNullArgs(PyObject *const *args)
-{
-    if (args == NULL) {
-        Py_UNREACHABLE();
-    }
-    return args;
-}
 
-// Fast path for calls without keyword arguments. If minpos is positive,
-// nargs is positive as well, so args cannot be NULL.
-#define _PyArg_UnpackKeywords(args, nargs, kwargs, kwnames, parser, minpos, maxpos, minkw, varpos, buf) \
-    (((minkw) == 0 && (kwargs) == NULL && (kwnames) == NULL && \
-      (minpos) <= (nargs) && ((varpos) || (nargs) <= (maxpos)) && \
-      ((minpos) > 0 || (args) != NULL)) ? \
-      _PyArg_NonNullArgs(args) : \
-     _PyArg_UnpackKeywords((args), (nargs), (kwargs), (kwnames), (parser), \
-                           (minpos), (maxpos), (minkw), (varpos), (buf)))
+// Fast path of _PyArg_UnpackKeywords() for calls without keyword arguments:
+// the positional arguments are used in place. The result is never NULL
+// on the fast path, so the caller's check of the result is optimized away.
+static inline PyObject * const *
+_PyArg_UnpackKeywordsFast(
+    PyObject *const *args,
+    Py_ssize_t nargs,
+    PyObject *kwargs,
+    PyObject *kwnames,
+    struct _PyArg_Parser *parser,
+    int minpos,
+    int maxpos,
+    int minkw,
+    int varpos,
+    PyObject **buf)
+{
+    if (minkw == 0 && kwargs == NULL && kwnames == NULL
+        && minpos <= nargs && (varpos || nargs <= maxpos))
+    {
+        if (minpos > 0) {
+            // nargs is positive, so args cannot be NULL.
+            if (args == NULL) {
+                Py_UNREACHABLE();
+            }
+            return args;
+        }
+        if (args != NULL) {
+            return args;
+        }
+    }
+    return _PyArg_UnpackKeywords(args, nargs, kwargs, kwnames, parser,
+                                 minpos, maxpos, minkw, varpos, buf);
+}
+#define _PyArg_UnpackKeywords _PyArg_UnpackKeywordsFast
 
 #ifdef __cplusplus
 }
