@@ -159,20 +159,60 @@ ascii_escape_unichar(Py_UCS4 c, unsigned char *output, Py_ssize_t chars)
     return chars;
 }
 
-/* The size of an escaped string is computed by summing the output size of
-   each character. Checking that sum for overflow on every character prevents
-   the compiler from vectorizing the loop. If Py_ssize_t is at least 64 bits
-   wide, a single check of the input length against the worst-case expansion
-   is done up front instead: a string that long cannot exist anyway. */
-#if SIZEOF_SIZE_T >= 8
-#  define ESCAPE_SIZE_CHECK_PER_CHAR 0
-#else
-#  define ESCAPE_SIZE_CHECK_PER_CHAR 1
-#endif
+/* Compute the size of an escaped string.
 
-/* Maximum number of output characters for one input character */
-#define ASCII_ESCAPE_MAX_EXPANSION 12
-#define ESCAPE_MAX_EXPANSION 6
+   The loops are specialized on the kind and branch-free, and the number of
+   extra characters is summed per chunk in an accumulator of the same width
+   as the input characters, so that the compiler can vectorize them. The
+   chunk size is chosen such that the accumulator cannot overflow. The total
+   size is checked for overflow once per chunk. */
+#define ESCAPE_SIZE_CHUNK_1BYTE 32        /* 5 extra chars * 32 <= UINT8_MAX */
+#define ESCAPE_SIZE_CHUNK_2BYTE 8192      /* 5 extra chars * 8192 <= UINT16_MAX */
+#define ESCAPE_SIZE_CHUNK_4BYTE 0x1000000 /* 11 extra chars * 2**24 <= UINT32_MAX */
+
+#define ESCAPE_SIZE_LOOP(TYPE, CHUNK, EXTRA) \
+    do { \
+        const TYPE *data = (const TYPE *)input; \
+        for (i = 0; i < input_chars; ) { \
+            Py_ssize_t end = input_chars; \
+            if (end - i > (CHUNK)) { \
+                end = i + (CHUNK); \
+            } \
+            TYPE extra = 0; \
+            for (; i < end; i++) { \
+                TYPE c = data[i]; \
+                extra += (TYPE)(EXTRA); \
+            } \
+            if (output_size > PY_SSIZE_T_MAX - (Py_ssize_t)extra) { \
+                return escape_size_overflow(); \
+            } \
+            output_size += (Py_ssize_t)extra; \
+        } \
+    } while (0)
+
+#define ESCAPE_SIZE(EXTRA) \
+    do { \
+        if (input_chars > PY_SSIZE_T_MAX - 2) { \
+            return escape_size_overflow(); \
+        } \
+        output_size = input_chars + 2; \
+        if (kind == PyUnicode_1BYTE_KIND) { \
+            ESCAPE_SIZE_LOOP(Py_UCS1, ESCAPE_SIZE_CHUNK_1BYTE, EXTRA); \
+        } \
+        else if (kind == PyUnicode_2BYTE_KIND) { \
+            ESCAPE_SIZE_LOOP(Py_UCS2, ESCAPE_SIZE_CHUNK_2BYTE, EXTRA); \
+        } \
+        else { \
+            assert(kind == PyUnicode_4BYTE_KIND); \
+            ESCAPE_SIZE_LOOP(Py_UCS4, ESCAPE_SIZE_CHUNK_4BYTE, EXTRA); \
+        } \
+    } while (0)
+
+/* Number of extra characters needed for the two-character escapes */
+#define SHORT_ESCAPE_EXTRA(c) \
+    (((c) == '"') + ((c) == '\\') \
+     - 4 * (((c) == '\b') | ((c) == '\t') | ((c) == '\n') \
+            | ((c) == '\f') | ((c) == '\r')))
 
 static Py_ssize_t
 escape_size_overflow(void)
@@ -187,33 +227,11 @@ ascii_escape_size(const void *input, int kind, Py_ssize_t input_chars)
     Py_ssize_t i;
     Py_ssize_t output_size;
 
-    if (!ESCAPE_SIZE_CHECK_PER_CHAR
-        && input_chars > (PY_SSIZE_T_MAX - 2) / ASCII_ESCAPE_MAX_EXPANSION)
-    {
-        return escape_size_overflow();
-    }
-
-    /* Compute the output size */
-    for (i = 0, output_size = 2; i < input_chars; i++) {
-        Py_UCS4 c = PyUnicode_READ(kind, input, i);
-        Py_ssize_t d;
-        if (S_CHAR(c)) {
-            d = 1;
-        }
-        else {
-            switch(c) {
-            case '\\': case '"': case '\b': case '\f':
-            case '\n': case '\r': case '\t':
-                d = 2; break;
-            default:
-                d = c >= 0x10000 ? 12 : 6;
-            }
-        }
-        if (ESCAPE_SIZE_CHECK_PER_CHAR && output_size > PY_SSIZE_T_MAX - d) {
-            return escape_size_overflow();
-        }
-        output_size += d;
-    }
+    /* Characters outside of the printable ASCII range are written as \uXXXX,
+       or as a surrogate pair of them for non-BMP characters. */
+    ESCAPE_SIZE(SHORT_ESCAPE_EXTRA(c)
+                + 5 * ((c < ' ') | (c > '~'))
+                + 6 * (((Py_UCS4)c >> 16) != 0));
 
     return output_size;
 }
@@ -309,32 +327,8 @@ escape_size(const void *input, int kind, Py_ssize_t input_chars)
     Py_ssize_t i;
     Py_ssize_t output_size;
 
-    if (!ESCAPE_SIZE_CHECK_PER_CHAR
-        && input_chars > (PY_SSIZE_T_MAX - 2) / ESCAPE_MAX_EXPANSION)
-    {
-        return escape_size_overflow();
-    }
-
-    /* Compute the output size */
-    for (i = 0, output_size = 2; i < input_chars; i++) {
-        Py_UCS4 c = PyUnicode_READ(kind, input, i);
-        Py_ssize_t d;
-        switch (c) {
-        case '\\': case '"': case '\b': case '\f':
-        case '\n': case '\r': case '\t':
-            d = 2;
-            break;
-        default:
-            if (c <= 0x1f)
-                d = 6;
-            else
-                d = 1;
-        }
-        if (ESCAPE_SIZE_CHECK_PER_CHAR && output_size > PY_SSIZE_T_MAX - d) {
-            return escape_size_overflow();
-        }
-        output_size += d;
-    }
+    /* Control characters are written as \u00XX */
+    ESCAPE_SIZE(SHORT_ESCAPE_EXTRA(c) + 5 * (c <= 0x1f));
 
     return output_size;
 }
