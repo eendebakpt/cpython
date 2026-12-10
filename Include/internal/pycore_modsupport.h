@@ -86,13 +86,25 @@ PyAPI_FUNC(PyObject * const *) _PyArg_UnpackKeywords(
     int minkw,
     int varpos,
     PyObject **buf);
+// The fast path of _PyArg_UnpackKeywords() returns the argument array as is.
+// Tell the compiler it is not NULL, so the caller's check of the result can
+// be omitted.
+static inline PyObject * const *
+_PyArg_NonNullArgs(PyObject *const *args)
+{
+    if (args == NULL) {
+        Py_UNREACHABLE();
+    }
+    return args;
+}
+
 // Fast path for calls without keyword arguments. If minpos is positive,
 // nargs is positive as well, so args cannot be NULL.
 #define _PyArg_UnpackKeywords(args, nargs, kwargs, kwnames, parser, minpos, maxpos, minkw, varpos, buf) \
     (((minkw) == 0 && (kwargs) == NULL && (kwnames) == NULL && \
       (minpos) <= (nargs) && ((varpos) || (nargs) <= (maxpos)) && \
       ((minpos) > 0 || (args) != NULL)) ? \
-      (args) : \
+      _PyArg_NonNullArgs(args) : \
      _PyArg_UnpackKeywords((args), (nargs), (kwargs), (kwnames), (parser), \
                            (minpos), (maxpos), (minkw), (varpos), (buf)))
 
