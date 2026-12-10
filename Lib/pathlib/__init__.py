@@ -1208,6 +1208,10 @@ class Path(PurePath):
         """
         Create a new directory at this given path.
         """
+        if exist_ok and self.is_dir():
+            # Fast path: checking for an existing directory is much cheaper
+            # than a failing mkdir(), in particular on Windows.
+            return
         try:
             os.mkdir(self, mode)
         except FileNotFoundError:

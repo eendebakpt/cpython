@@ -236,6 +236,10 @@ def makedirs(name, mode=0o777, exist_ok=False, *, parent_mode=None):
 
     """
     head, tail = path.split(name)
+    if exist_ok and path.isdir(name):
+        # Fast path: checking for an existing directory is much cheaper
+        # than a failing mkdir(), in particular on Windows.
+        return
     if not tail:
         head, tail = path.split(head)
     if head and tail and not path.exists(head):
