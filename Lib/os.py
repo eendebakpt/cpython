@@ -253,7 +253,7 @@ def makedirs(name, mode=0o777, exist_ok=False, *, parent_mode=None):
     head, tail = path.split(name)
     if not tail:
         head, tail = path.split(head)
-    if head and tail and not path.exists(head):
+    if head and tail:
         try:
             if parent_mode is not None:
                 makedirs(head, mode=parent_mode, exist_ok=exist_ok,
