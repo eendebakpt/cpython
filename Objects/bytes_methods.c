@@ -252,8 +252,11 @@ _Py_bytes_lower(char *result, const char *cptr, Py_ssize_t len)
 {
     Py_ssize_t i;
 
+    /* Branch-free arithmetic instead of Py_TOLOWER(): unlike the table
+       lookup, compilers can vectorize this loop. */
     for (i = 0; i < len; i++) {
-        result[i] = Py_TOLOWER((unsigned char) cptr[i]);
+        unsigned char c = (unsigned char) cptr[i];
+        result[i] = (char)(c ^ ((unsigned char)(c - 'A') < 26 ? 0x20 : 0));
     }
 }
 
@@ -268,8 +271,11 @@ _Py_bytes_upper(char *result, const char *cptr, Py_ssize_t len)
 {
     Py_ssize_t i;
 
+    /* Branch-free arithmetic instead of Py_TOUPPER(): unlike the table
+       lookup, compilers can vectorize this loop. */
     for (i = 0; i < len; i++) {
-        result[i] = Py_TOUPPER((unsigned char) cptr[i]);
+        unsigned char c = (unsigned char) cptr[i];
+        result[i] = (char)(c ^ ((unsigned char)(c - 'a') < 26 ? 0x20 : 0));
     }
 }
 
