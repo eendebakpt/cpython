@@ -5183,6 +5183,51 @@ Test___init___impl(TestObj *self, PyObject *args)
 /*[clinic end generated code: output=aed23c4a11467138 input=8e0d779137ce4f66]*/
 
 /*[clinic input]
+Test.__init__
+    self: self(type="TestObj *", always_reject_kwargs=True)
+
+Init method without parameters.
+
+always_reject_kwargs also makes the _PyArg_NoPositional() check
+unconditional: a subclass overriding __new__ cannot take positional
+arguments either.
+[clinic start generated code]*/
+
+PyDoc_STRVAR(Test___init____doc__,
+"Test()\n"
+"--\n"
+"\n"
+"Init method without parameters.\n"
+"\n"
+"always_reject_kwargs also makes the _PyArg_NoPositional() check\n"
+"unconditional: a subclass overriding __new__ cannot take positional\n"
+"arguments either.");
+
+static int
+Test___init___impl(TestObj *self);
+
+static int
+Test___init__(PyObject *self, PyObject *args, PyObject *kwargs)
+{
+    int return_value = -1;
+
+    if (!_PyArg_NoPositional("Test", args)) {
+        goto exit;
+    }
+    if (!_PyArg_NoKeywords("Test", kwargs)) {
+        goto exit;
+    }
+    return_value = Test___init___impl((TestObj *)self);
+
+exit:
+    return return_value;
+}
+
+static int
+Test___init___impl(TestObj *self)
+/*[clinic end generated code: output=e3deaff95180a10a input=a30766bfd9f9985d]*/
+
+/*[clinic input]
 @vectorcall
 @classmethod
 Test.__new__
