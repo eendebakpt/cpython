@@ -5184,6 +5184,55 @@ Test___init___impl(TestObj *self, PyObject *args)
 
 /*[clinic input]
 Test.__init__
+
+Init method without parameters.
+
+Without always_reject_kwargs the _PyArg_NoPositional() and
+_PyArg_NoKeywords() checks are skipped for a subclass overriding
+__new__.
+[clinic start generated code]*/
+
+PyDoc_STRVAR(Test___init____doc__,
+"Test()\n"
+"--\n"
+"\n"
+"Init method without parameters.\n"
+"\n"
+"Without always_reject_kwargs the _PyArg_NoPositional() and\n"
+"_PyArg_NoKeywords() checks are skipped for a subclass overriding\n"
+"__new__.");
+
+static int
+Test___init___impl(TestObj *self);
+
+static int
+Test___init__(PyObject *self, PyObject *args, PyObject *kwargs)
+{
+    int return_value = -1;
+    PyTypeObject *base_tp = TestType;
+
+    if ((Py_IS_TYPE(self, base_tp) ||
+         Py_TYPE(self)->tp_new == base_tp->tp_new) &&
+        !_PyArg_NoPositional("Test", args)) {
+        goto exit;
+    }
+    if ((Py_IS_TYPE(self, base_tp) ||
+         Py_TYPE(self)->tp_new == base_tp->tp_new) &&
+        !_PyArg_NoKeywords("Test", kwargs)) {
+        goto exit;
+    }
+    return_value = Test___init___impl((TestObj *)self);
+
+exit:
+    return return_value;
+}
+
+static int
+Test___init___impl(TestObj *self)
+/*[clinic end generated code: output=611a48cb7e2e6251 input=41130b4c9f26e0e6]*/
+
+/*[clinic input]
+Test.__init__
     self: self(type="TestObj *", always_reject_kwargs=True)
 
 Init method without parameters.
