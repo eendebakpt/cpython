@@ -1600,62 +1600,61 @@ copy_small_table(setentry *dest, setentry *src)
 #endif
 }
 
-/* set_replace_body_lock_held() replaces the contents of dst with those of
-   src, moving dst's old contents into src for proper cleanup on Py_DECREF.
+/* set_replace_body_lock_held() moves the contents of src into dst.  The old
+   contents of dst are handed to src, so they are released when the caller
+   drops its reference to src.
 
-   The caller holds the lock on dst.  src is an untracked temporary set,
-   so writes to its fields need no atomic operations.  If dst is shared,
-   mark src as shared too so the old dst table is freed after readers finish.
+   The caller holds the lock on dst.  src is a temporary set that is not
+   visible to other threads or to the GC, so writes to its fields need no
+   atomic operations.  src is left in a state that is only fit for
+   deallocation.
 */
 
 static void
 set_replace_body_lock_held(PySetObject *dst, PySetObject *src)
 {
-    Py_ssize_t t;
-    setentry *u;
-    setentry tab[PySet_MINSIZE];
-
     _Py_CRITICAL_SECTION_ASSERT_OBJECT_LOCKED(dst);
     assert(PySet_Check((PyObject *)dst));
     assert(PySet_Check((PyObject *)src));
     assert(!_PyObject_GC_IS_TRACKED(src));
     assert(_PyObject_IsUniquelyReferenced((PyObject *)src));
 
-    setentry *dst_table = dst->table;
-    setentry *src_table = src->table;
-    FT_ATOMIC_STORE_PTR_RELEASE(dst->table, NULL);
-    src->table = NULL;
-
-    t = dst->fill;     dst->fill = src->fill;       src->fill = t;
-    t = dst->used;
-    FT_ATOMIC_STORE_SSIZE_RELAXED(dst->used, src->used);
-    src->used = t;
-    t = dst->mask;
-    FT_ATOMIC_STORE_SSIZE_RELEASE(dst->mask, src->mask);
-    src->mask = t;
-
-    u = dst_table;
-    if (dst_table == dst->smalltable)
-        u = src->smalltable;
-    dst_table = src_table;
-    if (src_table == src->smalltable)
-        dst_table = dst->smalltable;
-    src_table = u;
-
-    if (dst_table == dst->smalltable || src_table == src->smalltable) {
-        memcpy(tab, dst->smalltable, sizeof(tab));
-        copy_small_table(dst->smalltable, src->smalltable);
-        memcpy(src->smalltable, tab, sizeof(tab));
+    setentry *old_table = dst->table;
+    Py_ssize_t old_used = dst->used;
+    Py_ssize_t old_mask = dst->mask;
+    setentry old_smalltable[PySet_MINSIZE];
+    int old_is_small = (old_table == dst->smalltable);
+    if (old_is_small) {
+        memcpy(old_smalltable, dst->smalltable, sizeof(old_smalltable));
     }
 
-    FT_ATOMIC_STORE_SSIZE_RELAXED(dst->hash, -1);
+    /* Move the contents of src into dst. */
+    FT_ATOMIC_STORE_PTR_RELEASE(dst->table, NULL);
+    dst->fill = src->fill;
+    FT_ATOMIC_STORE_SSIZE_RELAXED(dst->used, src->used);
+    FT_ATOMIC_STORE_SSIZE_RELEASE(dst->mask, src->mask);
+    if (src->table == src->smalltable) {
+        copy_small_table(dst->smalltable, src->smalltable);
+        FT_ATOMIC_STORE_PTR_RELEASE(dst->table, dst->smalltable);
+    }
+    else {
+        FT_ATOMIC_STORE_PTR_RELEASE(dst->table, src->table);
+    }
 
+    /* Hand the old contents of dst to src; set_dealloc() releases them. */
+    if (old_is_small) {
+        memcpy(src->smalltable, old_smalltable, sizeof(old_smalltable));
+        src->table = src->smalltable;
+    }
+    else {
+        src->table = old_table;
+    }
+    src->used = old_used;
+    src->mask = old_mask;
     if (SET_IS_SHARED(dst)) {
+        /* Other threads may still be reading the old table. */
         SET_MARK_SHARED(src);
     }
-
-    FT_ATOMIC_STORE_PTR_RELEASE(dst->table, dst_table);
-    src->table = src_table;
 }
 
 PyObject *
