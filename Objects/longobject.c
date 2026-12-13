@@ -156,14 +156,6 @@ long_normalize(PyLongObject *v)
 # define MAX_LONG_DIGITS ((INT64_MAX-1) / PyLong_SHIFT)
 #endif
 
-/* The freelist holds blocks of sizeof(PyLongObject) bytes: the padding
-   after ob_digit[0] can have space for more than one digit. */
-#define MAX_DIGITS_FOR_FREELIST \
-    ((Py_ssize_t)((sizeof(PyLongObject) - \
-                   offsetof(PyLongObject, long_value.ob_digit)) / sizeof(digit)))
-static_assert(MAX_DIGITS_FOR_FREELIST >= 1,
-              "int freelist blocks must hold at least one digit");
-
 static PyLongObject *
 long_alloc(Py_ssize_t size)
 {
@@ -178,19 +170,17 @@ long_alloc(Py_ssize_t size)
      * assume that there is always at least one digit present. */
     Py_ssize_t ndigits = size ? size : 1;
 
-    /* Number of bytes needed is: offsetof(PyLongObject, ob_digit) +
-    sizeof(digit)*size.  Previous incarnations of this code used
-    sizeof() instead of the offsetof, but this risks being
-    incorrect in the presence of padding between the header
-    and the digits. */
-    size_t nbytes = (offsetof(PyLongObject, long_value.ob_digit) +
-                     ndigits*sizeof(digit));
-    if (ndigits <= MAX_DIGITS_FOR_FREELIST) {
-        nbytes = sizeof(PyLongObject);
+    if (ndigits == 1) {
         result = (PyLongObject *)_Py_FREELIST_POP(PyLongObject, ints);
     }
     if (result == NULL) {
-        result = PyObject_Malloc(nbytes);
+        /* Number of bytes needed is: offsetof(PyLongObject, ob_digit) +
+        sizeof(digit)*size.  Previous incarnations of this code used
+        sizeof() instead of the offsetof, but this risks being
+        incorrect in the presence of padding between the header
+        and the digits. */
+        result = PyObject_Malloc(offsetof(PyLongObject, long_value.ob_digit) +
+                                ndigits*sizeof(digit));
         if (!result) {
             PyErr_NoMemory();
             return NULL;
@@ -3766,7 +3756,7 @@ _PyLong_ExactDealloc(PyObject *self)
         _Py_SetImmortal(self);
         return;
     }
-    if (_PyLong_DigitCount((PyLongObject *)self) <= MAX_DIGITS_FOR_FREELIST) {
+    if (_PyLong_IsCompact((PyLongObject *)self)) {
         _Py_FREELIST_FREE(ints, self, PyObject_Free);
         return;
     }
@@ -3786,9 +3776,7 @@ long_dealloc(PyObject *self)
         _Py_SetImmortal(self);
         return;
     }
-    if (PyLong_CheckExact(self)
-        && _PyLong_DigitCount((PyLongObject *)self) <= MAX_DIGITS_FOR_FREELIST)
-    {
+    if (PyLong_CheckExact(self) && _PyLong_IsCompact((PyLongObject *)self)) {
         _Py_FREELIST_FREE(ints, self, PyObject_Free);
         return;
     }
