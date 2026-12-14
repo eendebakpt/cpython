@@ -137,8 +137,6 @@ PY_CORE_CFLAGS=	$(PY_STDMODULE_CFLAGS) -DPy_BUILD_CORE
 PY_CORE_LDFLAGS=$(PY_LDFLAGS) $(PY_LDFLAGS_NODIST)
 CONFIGURE_EXE_LDFLAGS=@EXE_LDFLAGS@
 PY_CORE_EXE_LDFLAGS= $(if $(CONFIGURE_EXE_LDFLAGS), $(CONFIGURE_EXE_LDFLAGS) $(PY_LDFLAGS_NODIST), $(PY_CORE_LDFLAGS))
-# Strict or non-strict aliasing flags used to compile dtoa.c, see above
-CFLAGS_ALIASING=@CFLAGS_ALIASING@
 # Compilation flags only for ceval.c.
 CFLAGS_CEVAL=@CFLAGS_CEVAL@
 
@@ -543,7 +541,7 @@ PYTHON_OBJS=	\
 		Python/pystrcmp.o \
 		Python/pystrtod.o \
 		Python/pystrhex.o \
-		Python/dtoa.o \
+		Python/floatconv.o \
 		Python/fileutils.o \
 		Python/suggestions.o \
 		Python/perf_trampoline.o \
@@ -1601,7 +1599,10 @@ sharedmods: $(SHAREDMODS) pybuilddir.txt
 	$(MKDIR_P) $$target; \
 	for mod in X $(SHAREDMODS); do \
 		if test $$mod != X; then \
-			$(LN) -sf ../../$$mod $$target/`basename $$mod`; \
+			rel=`echo $$mod | sed 's,^Modules/,,'`; \
+			dest=$$target/$$rel; \
+			$(MKDIR_P) `dirname $$dest`; \
+			$(LN) -sf `pwd`/$$mod $$dest; \
 		fi; \
 	done
 
@@ -2477,11 +2478,13 @@ sharedinstall: all
 		done
 		@for i in X $(SHAREDMODS); do \
 		  if test $$i != X; then \
-		    echo $(INSTALL_SHARED) $$i $(DESTSHARED)/`basename $$i`; \
-		    $(INSTALL_SHARED) $$i $(DESTDIR)$(DESTSHARED)/`basename $$i`; \
+		    rel=`echo $$i | sed 's,^Modules/,,'`; \
+		    $(INSTALL) -d -m $(DIRMODE) $(DESTDIR)$(DESTSHARED)/`dirname $$rel`; \
+		    echo $(INSTALL_SHARED) $$i $(DESTSHARED)/$$rel; \
+		    $(INSTALL_SHARED) $$i $(DESTDIR)$(DESTSHARED)/$$rel; \
 			if test -d "$$i.dSYM"; then \
-				echo $(DSYMUTIL_PATH) $(DESTDIR)$(DESTSHARED)/`basename $$i`; \
-				$(DSYMUTIL_PATH) $(DESTDIR)$(DESTSHARED)/`basename $$i`; \
+				echo $(DSYMUTIL_PATH) $(DESTDIR)$(DESTSHARED)/$$rel; \
+				$(DSYMUTIL_PATH) $(DESTDIR)$(DESTSHARED)/$$rel; \
 			fi; \
 		  fi; \
 		done
@@ -2929,19 +2932,38 @@ libinstall:	all $(srcdir)/Modules/xxmodule.c
 		-o 0 -o 1 -o 2 $(COMPILEALL_OPTS) -d $(LIBDEST)/site-packages -f \
 		-x badsyntax $(DESTDIR)$(LIBDEST)/site-packages
 
+# The first lines of an installed Python script. With --enable-relocatable,
+# the script finds the interpreter relative to its own location.
+
+# For a script in $(BINDIR).
+BIN_SCRIPT_HEADER= \
+	if test "$(RELOCATABLE)" = yes; then \
+		sed "s,@PYTHON@,python$(LDVERSION)$(EXE)," $(srcdir)/Misc/relocatable-script-header.in; \
+	else \
+		printf '%s\n' '\#!$(EXENAME)'; \
+	fi
+
+# For python-config.py in $(LIBPL), three directories below $(prefix).
+LIBPL_SCRIPT_HEADER= \
+	if test "$(RELOCATABLE)" = yes && test '$(BINDIR)' = '$(prefix)/bin'; then \
+		sed "s,@PYTHON@,../../../bin/python$(LDVERSION)$(EXE)," $(srcdir)/Misc/relocatable-script-header.in; \
+	else \
+		printf '%s\n' '\#!$(EXENAME)'; \
+	fi
+
 # bpo-21536: Misc/python-config.sh is generated in the build directory
 # from $(srcdir)Misc/python-config.sh.in.
-python-config: $(srcdir)/Misc/python-config.in Misc/python-config.sh
+python-config: $(srcdir)/Misc/python-config.in Misc/python-config.sh $(srcdir)/Misc/relocatable-script-header.in
 	@ # Substitution happens here, as the completely-expanded BINDIR
 	@ # is not available in configure
-	sed -e "s,@EXENAME@,$(EXENAME)," < $(srcdir)/Misc/python-config.in >python-config.py
+	($(LIBPL_SCRIPT_HEADER); cat $(srcdir)/Misc/python-config.in) >python-config.py
 	@ # Replace makefile compat. variable references with shell script compat. ones; $(VAR) -> ${VAR}
 	LC_ALL=C sed -e 's,\$$(\([A-Za-z0-9_]*\)),\$$\{\1\},g' < Misc/python-config.sh >python-config
 	@ # On Darwin, always use the python version of the script, the shell
 	@ # version doesn't use the compiler customizations that are provided
 	@ # in python (_osx_support.py).
 	@if test `uname -s` = Darwin; then \
-		cp python-config.py python-config; \
+		($(BIN_SCRIPT_HEADER); cat $(srcdir)/Misc/python-config.in) >python-config; \
 	fi
 
 # With --enable-relocatable, the installed pkg-config files define prefix
@@ -2972,14 +2994,16 @@ BUILD_SCRIPTS_DIR=build/scripts-$(VERSION)
 SCRIPT_IDLE=$(BUILD_SCRIPTS_DIR)/idle$(VERSION)
 SCRIPT_PYDOC=$(BUILD_SCRIPTS_DIR)/pydoc$(VERSION)
 
+$(SCRIPT_IDLE) $(SCRIPT_PYDOC): Makefile $(srcdir)/Misc/relocatable-script-header.in
+
 $(SCRIPT_IDLE): $(srcdir)/Tools/scripts/idle3
 	@$(MKDIR_P) $(BUILD_SCRIPTS_DIR)
-	sed -e "s,/usr/bin/env python3,$(EXENAME)," < $(srcdir)/Tools/scripts/idle3 > $@
+	($(BIN_SCRIPT_HEADER); sed 1d $(srcdir)/Tools/scripts/idle3) > $@
 	@chmod +x $@
 
 $(SCRIPT_PYDOC): $(srcdir)/Tools/scripts/pydoc3
 	@$(MKDIR_P) $(BUILD_SCRIPTS_DIR)
-	sed -e "s,/usr/bin/env python3,$(EXENAME)," < $(srcdir)/Tools/scripts/pydoc3 > $@
+	($(BIN_SCRIPT_HEADER); sed 1d $(srcdir)/Tools/scripts/pydoc3) > $@
 	@chmod +x $@
 
 .PHONY: scripts
@@ -3304,12 +3328,8 @@ regen-jit: $(JIT_TARGETS)
 .c.o:
 	$(CC) -c $(PY_CORE_CFLAGS) -o $@ $<
 
-# bpo-30104: dtoa.c uses union to cast double to unsigned long[2]. clang 4.0
-# with -O2 or higher and strict aliasing miscompiles the ratio() function
-# causing rounding issues. Compile dtoa.c using -fno-strict-aliasing on clang.
-# https://bugs.llvm.org//show_bug.cgi?id=31928
-Python/dtoa.o: Python/dtoa.c
-	$(CC) -c $(PY_CORE_CFLAGS) $(CFLAGS_ALIASING) -o $@ $<
+Python/floatconv.o: $(srcdir)/Python/floatconv.c $(srcdir)/Python/zmij/zmij.c \
+		$(srcdir)/Python/zmij/zmij-c.h $(srcdir)/Python/ffc/ffc.h
 
 Python/ceval.o: Python/ceval.c
 	$(CC) -c $(PY_CORE_CFLAGS) $(CFLAGS_CEVAL) -o $@ $<
