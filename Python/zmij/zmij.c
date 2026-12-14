@@ -25,7 +25,8 @@
 
 #ifdef ZMIJ_USE_NEON
 // Use the provided definition.
-#elif defined(__ARM_NEON) || defined(_M_ARM64)
+#elif (defined(__ARM_NEON) && defined(__aarch64__)) || defined(_M_ARM64)
+// The NEON code uses AArch64-only intrinsics such as vqtbl1q_u8.
 #  define ZMIJ_USE_NEON ZMIJ_USE_SIMD
 #else
 #  define ZMIJ_USE_NEON 0
@@ -36,6 +37,8 @@
 
 #ifdef ZMIJ_USE_SSE
 // Use the provided definition.
+#elif defined(_M_ARM64EC) || defined(__arm64ec__)
+#  define ZMIJ_USE_SSE 0
 #elif defined(__SSE2__)
 #  define ZMIJ_USE_SSE ZMIJ_USE_SIMD
 #elif defined(_M_AMD64) || (defined(_M_IX86_FP) && _M_IX86_FP == 2)
@@ -51,8 +54,10 @@
 // Use the provided definition.
 static_assert(!ZMIJ_USE_SSE4_1 || ZMIJ_USE_SSE,
               "ZMIJ_USE_SSE should be enabled if ZMIJ_USE_SSE4_1 is enabled");
-#elif defined(__SSE4_1__) || defined(__AVX__)
+#elif (defined(__SSE4_1__) || defined(__AVX__)) && \
+    (defined(__x86_64__) || defined(_M_X64))
 // On MSVC there's no way to check for SSE4.1 specifically so check __AVX__.
+// The SSE4.1 code uses x86-64-only intrinsics such as _mm_cvtsi128_si64.
 #  define ZMIJ_USE_SSE4_1 ZMIJ_USE_SSE
 #else
 #  define ZMIJ_USE_SSE4_1 0
@@ -64,26 +69,23 @@ static_assert(!ZMIJ_USE_SSE4_1 || ZMIJ_USE_SSE,
 #  define ZMIJ_AARCH64 0
 #endif
 
-#ifdef __x86_64__
+#if defined(__x86_64__) && !defined(__arm64ec__)
 #  define ZMIJ_X86_64 1
 #else
 #  define ZMIJ_X86_64 0
 #endif
 
-#ifdef __clang__
-#  define ZMIJ_CLANG 1
-#else
-#  define ZMIJ_CLANG 0
-#endif
-
 #ifdef _MSC_VER
-#  define ZMIJ_MSC_VER _MSC_VER
+#  define ZMIJ_MSC_VERSION _MSC_VER
 #  include <intrin.h>  // __lzcnt64/_umul128/__umulh
 #else
-#  define ZMIJ_MSC_VER 0
+#  define ZMIJ_MSC_VERSION 0
 #endif
 
-#if defined(__has_builtin) && !defined(ZMIJ_NO_BUILTINS)
+#ifndef ZMIJ_USE_BUILTINS
+#  define ZMIJ_USE_BUILTINS 1
+#endif
+#if defined(__has_builtin) && ZMIJ_USE_BUILTINS
 #  define ZMIJ_HAS_BUILTIN(x) __has_builtin(x)
 #else
 #  define ZMIJ_HAS_BUILTIN(x) 0
@@ -113,14 +115,14 @@ static_assert(!ZMIJ_USE_SSE4_1 || ZMIJ_USE_SSE,
 
 #if ZMIJ_HAS_ATTRIBUTE(always_inline) && !ZMIJ_OPTIMIZE_SIZE
 #  define ZMIJ_INLINE __attribute__((always_inline)) inline
-#elif ZMIJ_MSC_VER
+#elif ZMIJ_MSC_VERSION
 #  define ZMIJ_INLINE __forceinline
 #else
 #  define ZMIJ_INLINE inline
 #endif
 
 #ifdef __GNUC__
-#  define ZMIJ_ASM(x) __asm__ x  // CPython: `asm` is not a keyword under -std=c11
+#  define ZMIJ_ASM(x) __asm__ x
 #else
 #  define ZMIJ_ASM(x) ((void)0)
 #endif
@@ -135,7 +137,7 @@ static_assert(!ZMIJ_USE_SSE4_1 || ZMIJ_USE_SSE,
 // Use the provided definition.
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 #  define ZMIJ_ALIGNAS(x) _Alignas(x)
-#elif ZMIJ_MSC_VER
+#elif ZMIJ_MSC_VERSION
 #  define ZMIJ_ALIGNAS(x) __declspec(align(x))
 #elif __GNUC__
 #  define ZMIJ_ALIGNAS(x) __attribute__((aligned(x)))
@@ -149,10 +151,10 @@ static const bool is_big_endian = true;
 static const bool is_big_endian = false;
 #endif
 
-static inline uint64_t bswap64(uint64_t x) {
+static inline uint64_t byteswap(uint64_t x) {
 #if ZMIJ_HAS_BUILTIN(__builtin_bswap64)
   return __builtin_bswap64(x);
-#elif ZMIJ_MSC_VER
+#elif ZMIJ_MSC_VERSION
   return _byteswap_uint64(x);
 #else
   return ((x & 0xff00000000000000) >> 56) | ((x & 0x00ff000000000000) >> 40) |
@@ -173,7 +175,7 @@ static inline int clz(uint64_t x) {
   unsigned long idx;
   _BitScanReverse64(&idx, x);  // Fallback to the BSR instruction.
   return 63 - idx;
-#elif ZMIJ_MSC_VER
+#elif ZMIJ_MSC_VERSION
   // Fallback to the 32-bit BSR instruction.
   unsigned long idx;
   if (_BitScanReverse(&idx, (uint32_t)(x >> 32))) return 31 - idx;
@@ -230,16 +232,16 @@ static uint128_t umul128(uint64_t x, uint64_t y) {
 #if ZMIJ_USE_INT128
   return (uint128_t)x * y;
 #else
-#  if defined(_M_AMD64)
+#  if defined(_M_ARM64) || defined(_M_ARM64EC)
+  {
+    uint128 result = {__umulh(x, y), x * y};
+    return result;
+  }
+#  elif defined(_M_AMD64)
   {
     uint64_t hi = 0;
     uint64_t lo = _umul128(x, y, &hi);
     uint128 result = {hi, lo};
-    return result;
-  }
-#  elif defined(_M_ARM64)
-  {
-    uint128 result = {__umulh(x, y), x * y};
     return result;
   }
 #  endif
@@ -445,7 +447,7 @@ static inline int count_trailing_nonzeros(uint64_t x) {
   // high bit is unused we can avoid the zero check by shifting the
   // datum left by one and inserting a sentinel bit at the end. This can
   // be faster than the automatically inserted range check.
-  if (is_big_endian) x = bswap64(x);
+  if (is_big_endian) x = byteswap(x);
   return ((size_t)70 - clz((x << 1) | 1)) / 8;  // size_t for native arithmetic
 }
 
@@ -495,7 +497,7 @@ static ZMIJ_INLINE char* write2(char* out, char a, char b) {
   return out + 2;
 }
 
-#if ZMIJ_USE_SSE && !ZMIJ_MSC_VER
+#if ZMIJ_USE_SSE && !ZMIJ_MSC_VERSION
 typedef __m128i m128i;
 #else
 typedef struct {
@@ -514,7 +516,7 @@ typedef struct {
 // File-scope SIMD constants used by to_bcd_4x4, to_unshuffled_digits, and
 // write_digits. The non-SIMD scalar paths don't need these.
 #if ZMIJ_USE_NEON
-#  if ZMIJ_MSC_VER
+#  if ZMIJ_MSC_VERSION
 typedef int32_t int32x4_storage[4];
 typedef int16_t int16x8_storage[8];
 #  else
@@ -571,7 +573,7 @@ enum {
 
 typedef struct {
   uint64_t threshold;
-  // +6 is needed for boundary cases found by verify.py.
+  // +6 covers the truncation of the fraction.
   uint64_t biased_half;
 #if ZMIJ_USE_NEON
   uint64_t mul_const;
@@ -1834,7 +1836,7 @@ static ZMIJ_INLINE __m128i to_bcd_4x4(__m128i y, const zmij_data* d) {
 static ZMIJ_MAYBE_UNUSED ZMIJ_INLINE int ctz(uint64_t x) {
 #if ZMIJ_HAS_BUILTIN(__builtin_ctzll)
   return __builtin_ctzll(x);
-#elif ZMIJ_MSC_VER
+#elif ZMIJ_MSC_VERSION
   unsigned long index;
   _BitScanForward64(&index, x);
   return (int)index;
@@ -1868,7 +1870,7 @@ static ZMIJ_INLINE bcd_result to_bcd8(uint64_t abcdefgh, const zmij_data* d) {
     uint64_t a_b_c_d_e_f_g_h =
         ab_cd_ef_gh +
         neg10 * (((ab_cd_ef_gh * div10_sig) >> div10_exp) & 0xf000f000f000f);
-    uint64_t bcd = is_big_endian ? a_b_c_d_e_f_g_h : bswap64(a_b_c_d_e_f_g_h);
+    uint64_t bcd = is_big_endian ? a_b_c_d_e_f_g_h : byteswap(a_b_c_d_e_f_g_h);
     bcd_result result = {bcd, count_trailing_nonzeros(bcd)};
     return result;
   }
@@ -1889,7 +1891,7 @@ static ZMIJ_INLINE bcd_result to_bcd8(uint64_t abcdefgh, const zmij_data* d) {
   uint64_t unshuffled_bcd =
       _mm_cvtsi128_si64(to_bcd_4x4(_mm_set_epi64x(0, abcd_efgh), d));
   int len = unshuffled_bcd ? 8 - ctz(unshuffled_bcd) / 8 : 0;
-  bcd_result result = {bswap64(unshuffled_bcd), len};
+  bcd_result result = {byteswap(unshuffled_bcd), len};
   return result;
 #elif ZMIJ_USE_SSE
   // Evaluate the 4-digit limbs and arrange them such that we get a result
@@ -2965,7 +2967,7 @@ static ZMIJ_INLINE char* do_write(uint64_t bin_sig, int64_t bin_exp,
 #if ZMIJ_USE_EXP_STRING_TABLE
   uint64_t exp_data = d->exp_strings[dec_exp + exp_string_offset];
   int len = (int)(exp_data >> 48);
-  if (is_big_endian) exp_data = bswap64(exp_data);
+  if (is_big_endian) exp_data = byteswap(exp_data);
   memcpy(buffer, &exp_data, num_bits == 64 ? 8 : 4);
   return buffer + len;
 #else
