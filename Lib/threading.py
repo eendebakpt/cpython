@@ -900,6 +900,13 @@ class serialize_iterator:
         with self._lock:
             return self._iterator.close()
 
+_py_serialize_iterator = serialize_iterator
+
+try:
+    from _thread import serialize_iterator
+except ImportError:
+    pass
+
 
 def synchronized_iterator(func):
     """Wrap an iterator-returning callable to make its iterators thread-safe.

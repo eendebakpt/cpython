@@ -711,6 +711,149 @@ _thread_RLock__at_fork_reinit(PyObject *self, PyObject *Py_UNUSED(ignored))
 
 #endif /* defined(HAVE_FORK) */
 
+PyDoc_STRVAR(serialize_iterator_new__doc__,
+"serialize_iterator(iterable)\n"
+"--\n"
+"\n"
+"Wrap a non-concurrent iterator with a lock to enforce sequential access.\n"
+"\n"
+"Applies a non-reentrant lock around calls to __next__.  If the\n"
+"wrapped iterator also defines send(), throw(), or close(), those\n"
+"calls are serialized as well.\n"
+"\n"
+"Allows iterator and generator instances to be shared by multiple\n"
+"consumer threads.");
+
+static PyObject *
+serialize_iterator_new_impl(PyTypeObject *type, PyObject *iterable);
+
+static PyObject *
+serialize_iterator_new(PyTypeObject *type, PyObject *args, PyObject *kwargs)
+{
+    PyObject *return_value = NULL;
+    #if defined(Py_BUILD_CORE) && !defined(Py_BUILD_CORE_MODULE)
+
+    #define NUM_KEYWORDS 1
+    static struct {
+        PyGC_Head _this_is_not_used;
+        PyObject_VAR_HEAD
+        Py_hash_t ob_hash;
+        PyObject *ob_item[NUM_KEYWORDS];
+    } _kwtuple = {
+        .ob_base = PyVarObject_HEAD_INIT(&PyTuple_Type, NUM_KEYWORDS)
+        .ob_hash = -1,
+        .ob_item = { &_Py_ID(iterable), },
+    };
+    #undef NUM_KEYWORDS
+    #define KWTUPLE (&_kwtuple.ob_base.ob_base)
+
+    #else  // !Py_BUILD_CORE
+    #  define KWTUPLE NULL
+    #endif  // !Py_BUILD_CORE
+
+    static const char * const _keywords[] = {"iterable", NULL};
+    static _PyArg_Parser _parser = {
+        .keywords = _keywords,
+        .fname = "serialize_iterator",
+        .kwtuple = KWTUPLE,
+    };
+    #undef KWTUPLE
+    PyObject *argsbuf[1];
+    PyObject * const *fastargs;
+    Py_ssize_t nargs = PyTuple_GET_SIZE(args);
+    PyObject *iterable;
+
+    fastargs = _PyArg_UnpackKeywords(_PyTuple_CAST(args)->ob_item, nargs, kwargs, NULL, &_parser,
+            /*minpos*/ 1, /*maxpos*/ 1, /*minkw*/ 0, /*varpos*/ 0, argsbuf);
+    if (!fastargs) {
+        goto exit;
+    }
+    iterable = fastargs[0];
+    return_value = serialize_iterator_new_impl(type, iterable);
+
+exit:
+    return return_value;
+}
+
+PyDoc_STRVAR(_thread_serialize_iterator_send__doc__,
+"send($self, value, /)\n"
+"--\n"
+"\n"
+"Send a value to a generator.\n"
+"\n"
+"Raises AttributeError if not a generator.");
+
+#define _THREAD_SERIALIZE_ITERATOR_SEND_METHODDEF    \
+    {"send", (PyCFunction)_thread_serialize_iterator_send, METH_O, _thread_serialize_iterator_send__doc__},
+
+static PyObject *
+_thread_serialize_iterator_send_impl(serialize_iterator_object *self,
+                                     PyObject *value);
+
+static PyObject *
+_thread_serialize_iterator_send(PyObject *self, PyObject *value)
+{
+    PyObject *return_value = NULL;
+
+    return_value = _thread_serialize_iterator_send_impl((serialize_iterator_object *)self, value);
+
+    return return_value;
+}
+
+PyDoc_STRVAR(_thread_serialize_iterator_throw__doc__,
+"throw($self, /, *args)\n"
+"--\n"
+"\n"
+"Call throw() on a generator.\n"
+"\n"
+"Raises AttributeError if not a generator.");
+
+#define _THREAD_SERIALIZE_ITERATOR_THROW_METHODDEF    \
+    {"throw", _PyCFunction_CAST(_thread_serialize_iterator_throw), METH_FASTCALL, _thread_serialize_iterator_throw__doc__},
+
+static PyObject *
+_thread_serialize_iterator_throw_impl(serialize_iterator_object *self,
+                                      PyObject *args);
+
+static PyObject *
+_thread_serialize_iterator_throw(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
+{
+    PyObject *return_value = NULL;
+    PyObject *__clinic_args = NULL;
+
+    __clinic_args = PyTuple_FromArray(args, nargs);
+    if (__clinic_args == NULL) {
+        goto exit;
+    }
+    return_value = _thread_serialize_iterator_throw_impl((serialize_iterator_object *)self, __clinic_args);
+
+exit:
+    /* Cleanup for args */
+    Py_XDECREF(__clinic_args);
+
+    return return_value;
+}
+
+PyDoc_STRVAR(_thread_serialize_iterator_close__doc__,
+"close($self, /)\n"
+"--\n"
+"\n"
+"Call close() on a generator.\n"
+"\n"
+"Raises AttributeError if not a generator.");
+
+#define _THREAD_SERIALIZE_ITERATOR_CLOSE_METHODDEF    \
+    {"close", (PyCFunction)_thread_serialize_iterator_close, METH_NOARGS, _thread_serialize_iterator_close__doc__},
+
+static PyObject *
+_thread_serialize_iterator_close_impl(serialize_iterator_object *self);
+
+static PyObject *
+_thread_serialize_iterator_close(PyObject *self, PyObject *Py_UNUSED(ignored))
+{
+    return _thread_serialize_iterator_close_impl((serialize_iterator_object *)self);
+}
+
 PyDoc_STRVAR(_thread_daemon_threads_allowed__doc__,
 "daemon_threads_allowed($module, /)\n"
 "--\n"
@@ -1263,4 +1406,4 @@ exit:
 #endif /* !defined(_THREAD_SET_NAME_METHODDEF) */
 #define _THREAD__THREADHANDLE_IDENT_GETSETDEF {"ident", (getter)_thread__ThreadHandle_ident_get, (setter)NULL, NULL},
 
-/*[clinic end generated code: output=760b0251ceee4ff5 input=a9049054013a1b77]*/
+/*[clinic end generated code: output=865f1f40a3ce22d8 input=a9049054013a1b77]*/

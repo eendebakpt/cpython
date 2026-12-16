@@ -30,6 +30,7 @@ typedef struct {
     PyTypeObject *excepthook_type;
     PyTypeObject *lock_type;
     PyTypeObject *rlock_type;
+    PyTypeObject *serialize_iterator_type;
     PyTypeObject *local_type;
     PyTypeObject *local_dummy_type;
     PyTypeObject *thread_handle_type;
@@ -52,6 +53,14 @@ typedef struct {
 } rlockobject;
 
 #define rlockobject_CAST(op)    ((rlockobject *)(op))
+
+typedef struct {
+    PyObject_HEAD
+    PyObject *it;
+    PyMutex mutex;
+} serialize_iterator_object;
+
+#define serialize_iterator_object_CAST(op) ((serialize_iterator_object *)(op))
 
 static inline thread_module_state*
 get_thread_state(PyObject *module)
@@ -85,9 +94,10 @@ static PF_SET_THREAD_DESCRIPTION pSetThreadDescription = NULL;
 module _thread
 class _thread.lock "lockobject *" "clinic_state()->lock_type"
 class _thread.RLock "rlockobject *" "clinic_state()->rlock_type"
+class _thread.serialize_iterator "serialize_iterator_object *" "clinic_state()->serialize_iterator_type"
 class _thread._ThreadHandle "PyObject *" "clinic_state()->thread_handle_type"
 [clinic start generated code]*/
-/*[clinic end generated code: output=da39a3ee5e6b4b0d input=bd4eae07ae18bc2c]*/
+/*[clinic end generated code: output=da39a3ee5e6b4b0d input=85ca1fd1aebfc495]*/
 
 #define clinic_state() get_thread_state_by_cls(type)
 #include "clinic/_threadmodule.c.h"
@@ -1374,6 +1384,192 @@ static PyType_Spec rlock_type_spec = {
     .flags = (Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE |
               Py_TPFLAGS_HAVE_GC | Py_TPFLAGS_IMMUTABLETYPE | Py_TPFLAGS_MANAGED_WEAKREF),
     .slots = rlock_type_slots,
+};
+
+/* serialize_iterator objects */
+
+/*[clinic input]
+@classmethod
+_thread.serialize_iterator.__new__ as serialize_iterator_new
+
+    iterable: object
+
+Wrap a non-concurrent iterator with a lock to enforce sequential access.
+
+Applies a non-reentrant lock around calls to __next__.  If the
+wrapped iterator also defines send(), throw(), or close(), those
+calls are serialized as well.
+
+Allows iterator and generator instances to be shared by multiple
+consumer threads.
+[clinic start generated code]*/
+
+static PyObject *
+serialize_iterator_new_impl(PyTypeObject *type, PyObject *iterable)
+/*[clinic end generated code: output=e624ae3353835d48 input=3d4d934e068139da]*/
+{
+    PyObject *it = PyObject_GetIter(iterable);
+    if (it == NULL) {
+        return NULL;
+    }
+    serialize_iterator_object *self =
+        (serialize_iterator_object *)type->tp_alloc(type, 0);
+    if (self == NULL) {
+        Py_DECREF(it);
+        return NULL;
+    }
+    self->it = it;
+    return (PyObject *)self;
+}
+
+static void
+serialize_iterator_dealloc(PyObject *op)
+{
+    serialize_iterator_object *self = serialize_iterator_object_CAST(op);
+    PyTypeObject *tp = Py_TYPE(self);
+    PyObject_GC_UnTrack(self);
+    Py_XDECREF(self->it);
+    tp->tp_free(self);
+    Py_DECREF(tp);
+}
+
+static int
+serialize_iterator_traverse(PyObject *op, visitproc visit, void *arg)
+{
+    serialize_iterator_object *self = serialize_iterator_object_CAST(op);
+    Py_VISIT(Py_TYPE(self));
+    Py_VISIT(self->it);
+    return 0;
+}
+
+/* Like threading.Lock.acquire(), waiting for the lock can be interrupted
+   by a signal. */
+static int
+serialize_iterator_lock(serialize_iterator_object *self)
+{
+    if (PyMutex_LockFast(&self->mutex)) {
+        return 0;
+    }
+    PyLockStatus r = _PyMutex_LockTimed(
+        &self->mutex, -1,
+        _PY_LOCK_PYTHONLOCK | _PY_LOCK_HANDLE_SIGNALS | _PY_LOCK_DETACH);
+    if (r != PY_LOCK_ACQUIRED) {
+        assert(PyErr_Occurred());
+        return -1;
+    }
+    return 0;
+}
+
+static PyObject *
+serialize_iterator_next(PyObject *op)
+{
+    serialize_iterator_object *self = serialize_iterator_object_CAST(op);
+    PyObject *it = self->it;
+    if (serialize_iterator_lock(self) < 0) {
+        return NULL;
+    }
+    PyObject *result = Py_TYPE(it)->tp_iternext(it);
+    PyMutex_Unlock(&self->mutex);
+    return result;
+}
+
+/*[clinic input]
+_thread.serialize_iterator.send
+
+    value: object
+    /
+
+Send a value to a generator.
+
+Raises AttributeError if not a generator.
+[clinic start generated code]*/
+
+static PyObject *
+_thread_serialize_iterator_send_impl(serialize_iterator_object *self,
+                                     PyObject *value)
+/*[clinic end generated code: output=539127ad8b86b38e input=10ea14da18eb1321]*/
+{
+    if (serialize_iterator_lock(self) < 0) {
+        return NULL;
+    }
+    PyObject *result = PyObject_CallMethodOneArg(self->it, &_Py_ID(send),
+                                                 value);
+    PyMutex_Unlock(&self->mutex);
+    return result;
+}
+
+/*[clinic input]
+_thread.serialize_iterator.throw
+
+    *args: tuple
+
+Call throw() on a generator.
+
+Raises AttributeError if not a generator.
+[clinic start generated code]*/
+
+static PyObject *
+_thread_serialize_iterator_throw_impl(serialize_iterator_object *self,
+                                      PyObject *args)
+/*[clinic end generated code: output=ae08f10ca772173b input=4c8daaa72341c9f6]*/
+{
+    if (serialize_iterator_lock(self) < 0) {
+        return NULL;
+    }
+    PyObject *result = NULL;
+    PyObject *method = PyObject_GetAttr(self->it, &_Py_ID(throw));
+    if (method != NULL) {
+        result = PyObject_CallObject(method, args);
+        Py_DECREF(method);
+    }
+    PyMutex_Unlock(&self->mutex);
+    return result;
+}
+
+/*[clinic input]
+_thread.serialize_iterator.close
+
+Call close() on a generator.
+
+Raises AttributeError if not a generator.
+[clinic start generated code]*/
+
+static PyObject *
+_thread_serialize_iterator_close_impl(serialize_iterator_object *self)
+/*[clinic end generated code: output=b27cab6b89d9779f input=aeac15895c4f8a6b]*/
+{
+    if (serialize_iterator_lock(self) < 0) {
+        return NULL;
+    }
+    PyObject *result = PyObject_CallMethodNoArgs(self->it, &_Py_ID(close));
+    PyMutex_Unlock(&self->mutex);
+    return result;
+}
+
+static PyMethodDef serialize_iterator_methods[] = {
+    _THREAD_SERIALIZE_ITERATOR_SEND_METHODDEF
+    _THREAD_SERIALIZE_ITERATOR_THROW_METHODDEF
+    _THREAD_SERIALIZE_ITERATOR_CLOSE_METHODDEF
+    {NULL, NULL}           /* sentinel */
+};
+
+static PyType_Slot serialize_iterator_type_slots[] = {
+    {Py_tp_dealloc, serialize_iterator_dealloc},
+    {Py_tp_doc, (void *)serialize_iterator_new__doc__},
+    {Py_tp_traverse, serialize_iterator_traverse},
+    {Py_tp_iter, PyObject_SelfIter},
+    {Py_tp_iternext, serialize_iterator_next},
+    {Py_tp_methods, serialize_iterator_methods},
+    {Py_tp_new, serialize_iterator_new},
+    {0, 0},
+};
+
+static PyType_Spec serialize_iterator_type_spec = {
+    .name = "threading.serialize_iterator",
+    .basicsize = sizeof(serialize_iterator_object),
+    .flags = (Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE | Py_TPFLAGS_HAVE_GC |
+              Py_TPFLAGS_IMMUTABLETYPE),
+    .slots = serialize_iterator_type_slots,
 };
 
 /* Thread-local objects */
@@ -2758,6 +2954,16 @@ thread_module_exec(PyObject *module)
         return -1;
     }
 
+    // serialize_iterator
+    state->serialize_iterator_type = (PyTypeObject *)PyType_FromModuleAndSpec(
+        module, &serialize_iterator_type_spec, NULL);
+    if (state->serialize_iterator_type == NULL) {
+        return -1;
+    }
+    if (PyModule_AddType(module, state->serialize_iterator_type) < 0) {
+        return -1;
+    }
+
     // Local dummy
     state->local_dummy_type = (PyTypeObject *)PyType_FromSpec(&local_dummy_type_spec);
     if (state->local_dummy_type == NULL) {
@@ -2844,6 +3050,7 @@ thread_module_traverse(PyObject *module, visitproc visit, void *arg)
     Py_VISIT(state->excepthook_type);
     Py_VISIT(state->lock_type);
     Py_VISIT(state->rlock_type);
+    Py_VISIT(state->serialize_iterator_type);
     Py_VISIT(state->local_type);
     Py_VISIT(state->local_dummy_type);
     Py_VISIT(state->thread_handle_type);
@@ -2857,6 +3064,7 @@ thread_module_clear(PyObject *module)
     Py_CLEAR(state->excepthook_type);
     Py_CLEAR(state->lock_type);
     Py_CLEAR(state->rlock_type);
+    Py_CLEAR(state->serialize_iterator_type);
     Py_CLEAR(state->local_type);
     Py_CLEAR(state->local_dummy_type);
     Py_CLEAR(state->thread_handle_type);

@@ -2384,7 +2384,9 @@ class BarrierTests(lock_tests.BarrierTests):
 
 ## Test Synchronization tools for iterators ################
 
-class ThreadingIteratorToolsTests(BaseTestCase):
+class SerializeIteratorTests:
+    serialize_iterator = None
+
     def test_serialize_serializes_concurrent_iteration(self):
         limit = 10_000
         workers_count = 10
@@ -2405,7 +2407,7 @@ class ThreadingIteratorToolsTests(BaseTestCase):
             with result_lock:
                 result += total
 
-        iterator = threading.serialize_iterator(producer(limit))
+        iterator = self.serialize_iterator(producer(limit))
         workers = [
             threading.Thread(target=consumer, args=(iterator,))
             for _ in range(workers_count)
@@ -2433,7 +2435,7 @@ class ThreadingIteratorToolsTests(BaseTestCase):
             except ValueError:
                 yield "caught"
 
-        it = threading.serialize_iterator(echo())
+        it = self.serialize_iterator(echo())
 
         # Test __next__
         self.assertEqual(next(it), "ready")
@@ -2453,7 +2455,7 @@ class ThreadingIteratorToolsTests(BaseTestCase):
     def test_serialize_methods_attribute_error(self):
         # A standard iterator that does not have send/throw/close
         # should raise AttributeError when called.
-        standard_it = threading.serialize_iterator([1, 2, 3])
+        standard_it = self.serialize_iterator([1, 2, 3])
 
         with self.assertRaises(AttributeError):
             standard_it.send("foo")
@@ -2465,34 +2467,45 @@ class ThreadingIteratorToolsTests(BaseTestCase):
             standard_it.close()
 
     def test_serialize_generator_methods_locking(self):
-        # Verifies that generator methods also acquire the lock.
-        # We can test this by checking if the lock is held during the call.
+        # Verifies that generator methods also acquire the lock: while one
+        # of them is executing, a call from another thread has to wait.
 
-        class LockCheckingGenerator:
-            def __init__(self, lock):
-                self.lock = lock
+        class BlockingGenerator:
+            def __init__(self):
+                self.entered = threading.Event()
+                self.release = threading.Event()
             def __iter__(self):
                 return self
-            def send(self, value):
-                if not self.lock.locked():
-                    raise RuntimeError("Lock not held during send()")
-                return value
-            def throw(self, *args):
-                if not self.lock.locked():
-                    raise RuntimeError("Lock not held during throw()")
-            def close(self):
-                if not self.lock.locked():
-                    raise RuntimeError("Lock not held during close()")
+            def __next__(self):
+                return "next"
+            def block(self, *args):
+                self.entered.set()
+                self.release.wait()
+            send = throw = close = block
 
-        # Manually create the serialize object to inspect the lock
-        it = threading.serialize_iterator([])
-        mock_gen = LockCheckingGenerator(it._lock)
-        it._iterator = mock_gen
-
-        # These should not raise RuntimeError
-        it.send(1)
-        it.throw(ValueError)
-        it.close()
+        for method, args in [("send", (1,)), ("throw", (ValueError,)),
+                             ("close", ())]:
+            with self.subTest(method=method):
+                gen = BlockingGenerator()
+                it = self.serialize_iterator(gen)
+                results = []
+                blocker = threading.Thread(target=getattr(it, method),
+                                           args=args)
+                waiter = threading.Thread(
+                    target=lambda: results.append(next(it)))
+                with threading_helper.wait_threads_exit():
+                    blocker.start()
+                    try:
+                        self.assertTrue(
+                            gen.entered.wait(support.SHORT_TIMEOUT))
+                        waiter.start()
+                        waiter.join(0.05)
+                        self.assertEqual(results, [])
+                    finally:
+                        gen.release.set()
+                        blocker.join()
+                    waiter.join()
+                self.assertEqual(results, ["next"])
 
     def test_serialize_next_exception(self):
         # Verify exception pass through for calls to next()
@@ -2501,10 +2514,38 @@ class ThreadingIteratorToolsTests(BaseTestCase):
             raise RuntimeError
             yield None
 
-        g = threading.serialize_iterator(f())
+        g = self.serialize_iterator(f())
         with self.assertRaises(RuntimeError):
             next(g)
 
+    def test_serialize_constructor(self):
+        it = self.serialize_iterator(iterable=[1, 2])
+        self.assertIs(iter(it), it)
+        self.assertEqual(list(it), [1, 2])
+        with self.assertRaises(TypeError):
+            self.serialize_iterator(1)
+        with self.assertRaises(TypeError):
+            self.serialize_iterator()
+
+    def test_serialize_subclass(self):
+        class Subclass(self.serialize_iterator):
+            pass
+
+        self.assertEqual(list(Subclass([1, 2])), [1, 2])
+
+
+class PySerializeIteratorTests(SerializeIteratorTests, BaseTestCase):
+    serialize_iterator = staticmethod(threading._py_serialize_iterator)
+
+
+@unittest.skipUnless(hasattr(_thread, 'serialize_iterator'),
+                     'serialize_iterator not implemented in C')
+class CSerializeIteratorTests(SerializeIteratorTests, BaseTestCase):
+    serialize_iterator = staticmethod(
+        getattr(_thread, 'serialize_iterator', None))
+
+
+class ThreadingIteratorToolsTests(BaseTestCase):
     def test_synchronized_serializes_generator_instances(self):
         unique = 10
         repetitions = 5
