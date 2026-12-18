@@ -496,6 +496,60 @@ def empty_cell(empty=True):
     return f.__closure__[0]
 
 
+class FunctionGCTest(unittest.TestCase):
+    # The cyclic GC caches which attributes of a function it can skip.
+
+    def check_cycle_collected(self, setup):
+        def func():
+            "docstring"
+        # Let the GC see the function with its original attributes.
+        gc.collect()
+        setup(func)
+        ref = weakref.ref(func)
+        del func
+        support.gc_collect()
+        self.assertIsNone(ref())
+
+    def test_cycle_through_name(self):
+        class Str(str):
+            pass
+
+        for attr in '__name__', '__qualname__':
+            with self.subTest(attr=attr):
+                def setup(func):
+                    name = Str('name')
+                    name.func = func
+                    setattr(func, attr, name)
+                self.check_cycle_collected(setup)
+
+    def test_cycle_through_doc_and_module(self):
+        class Obj:
+            pass
+
+        for attr in '__doc__', '__module__':
+            with self.subTest(attr=attr):
+                def setup(func):
+                    obj = Obj()
+                    obj.func = func
+                    setattr(func, attr, obj)
+                self.check_cycle_collected(setup)
+
+    def test_cycle_through_code(self):
+        def setup(func):
+            code = func.__code__
+            func.__code__ = code.replace(co_consts=code.co_consts + ([func],))
+        self.check_cycle_collected(setup)
+
+    def test_get_referents(self):
+        def func():
+            "docstring"
+        gc.collect()
+        referents = gc.get_referents(func)
+        for obj in (func.__code__, func.__globals__, func.__name__,
+                    func.__doc__):
+            self.assertTrue(any(obj is ref for ref in referents))
+
+
 class CellTest(unittest.TestCase):
     def test_comparison(self):
         # These tests are here simply to exercise the comparison code;

@@ -716,6 +716,35 @@ error:
 
 /* The caller is responsible for ensuring that the given data is valid. */
 
+#ifndef Py_GIL_DISABLED
+/* The only objects a code object references, as far as the GC is concerned,
+ * are its constants. So it needs tracking only if one of the constants may
+ * be part of a reference cycle, which is not the case for objects that are
+ * not GC objects, untracked code objects and tuples of these. Code objects
+ * created by the compiler or by marshal are never tracked.
+ * (On the free-threaded build code objects are always tracked, since they
+ * use deferred reference counting.) */
+static int
+code_const_may_be_tracked(PyObject *v, int depth)
+{
+    if (!_PyType_IS_GC(Py_TYPE(v))) {
+        return 0;
+    }
+    if (PyCode_Check(v)) {
+        return _PyObject_GC_IS_TRACKED(v);
+    }
+    if (PyTuple_CheckExact(v) && depth < 8) {
+        for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(v); i++) {
+            if (code_const_may_be_tracked(PyTuple_GET_ITEM(v, i), depth + 1)) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    return 1;
+}
+#endif
+
 PyCodeObject *
 _PyCode_New(struct _PyCodeConstructor *con)
 {
@@ -754,8 +783,12 @@ _PyCode_New(struct _PyCodeConstructor *con)
 
 #ifdef Py_GIL_DISABLED
     co->_co_unique_id = _PyObject_AssignUniqueId((PyObject *)co);
-#endif
     _PyObject_GC_TRACK(co);
+#else
+    if (code_const_may_be_tracked(co->co_consts, 0)) {
+        _PyObject_GC_TRACK(co);
+    }
+#endif
     Py_XDECREF(replacement_locations);
     return co;
 }

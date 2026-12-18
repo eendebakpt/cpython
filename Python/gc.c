@@ -5,6 +5,7 @@
 #include "Python.h"
 #include "pycore_ceval.h"         // _Py_set_eval_breaker_bit()
 #include "pycore_dict.h"          // _PyInlineValuesSize()
+#include "pycore_function.h"      // _PyFunction_TraverseGC()
 #include "pycore_genobject.h"     // _PyGen_FinalizerIsNoop()
 #include "pycore_initconfig.h"    // _PyStatus_OK()
 #include "pycore_context.h"
@@ -495,6 +496,9 @@ subtract_refs(PyGC_Head *containers)
     for (; gc != containers; gc = GC_NEXT(gc)) {
         PyObject *op = FROM_GC(gc);
         traverse = Py_TYPE(op)->tp_traverse;
+        if (traverse == PyFunction_Type.tp_traverse) {
+            traverse = _PyFunction_TraverseGC;
+        }
         (void) traverse(op,
                         visit_decref,
                         op);
@@ -605,6 +609,9 @@ move_unreachable(PyGC_Head *young, PyGC_Head *unreachable)
              */
             PyObject *op = FROM_GC(gc);
             traverseproc traverse = Py_TYPE(op)->tp_traverse;
+            if (traverse == PyFunction_Type.tp_traverse) {
+                traverse = _PyFunction_TraverseGC;
+            }
             _PyObject_ASSERT_WITH_MSG(op, gc_get_refs(gc) > 0,
                                       "refcount is too small");
             // NOTE: visit_reachable may change gc->_gc_next when

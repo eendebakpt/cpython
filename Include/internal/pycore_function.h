@@ -20,6 +20,10 @@ PyAPI_FUNC(PyObject *) _PyFunction_Vectorcall(
 
 extern PyFunctionObject* _PyFunction_FromConstructor(PyFrameConstructor *constr);
 
+// Traversal for the cyclic GC only: skips fields that are known not to be
+// tracked GC objects.
+extern int _PyFunction_TraverseGC(PyObject *self, visitproc visit, void *arg);
+
 static inline int
 _PyFunction_IsVersionValid(uint32_t version)
 {

@@ -146,6 +146,7 @@ _PyFunction_FromConstructor(PyFrameConstructor *constr)
     op->func_typeparams = NULL;
     op->vectorcall = _PyFunction_Vectorcall;
     op->func_version = FUNC_VERSION_UNSET;
+    op->_func_gc_flags = 0;
     // NOTE: functions created via FrameConstructor do not use deferred
     // reference counting because they are typically not part of cycles
     // nor accessed by multiple threads.
@@ -224,6 +225,7 @@ PyFunction_NewWithQualName(PyObject *code, PyObject *globals, PyObject *qualname
     op->func_typeparams = NULL;
     op->vectorcall = _PyFunction_Vectorcall;
     op->func_version = FUNC_VERSION_UNSET;
+    op->_func_gc_flags = 0;
     if (((code_obj->co_flags & CO_NESTED) == 0) ||
         (code_obj->co_flags & CO_METHOD)) {
         // Use deferred reference counting for top-level functions, but not
@@ -668,6 +670,17 @@ class function "PyFunctionObject *" "&PyFunction_Type"
 
 #include "clinic/funcobject.c.h"
 
+/* The cyclic GC caches in _func_gc_flags which fields it does not have to
+ * visit, see _PyFunction_TraverseGC(). The cache must be reset when one of
+ * these fields is assigned: before the assignment, since releasing the old
+ * value can trigger a collection, and after it, since on the free-threaded
+ * build a collection can run before the new value is stored. */
+static inline void
+func_reset_gc_flags(PyFunctionObject *op)
+{
+    FT_ATOMIC_STORE_UINT8_RELAXED(op->_func_gc_flags, 0);
+}
+
 static PyObject *
 func_get_code(PyObject *self, void *Py_UNUSED(ignored))
 {
@@ -728,6 +741,7 @@ func_set_code(PyObject *self, PyObject *value, void *Py_UNUSED(ignored))
     func_clear_version(interp, op);
     PyObject *old_code = op->func_code;
     op->func_code = Py_NewRef(value);
+    func_reset_gc_flags(op);
     _PyEval_StartTheWorld(interp);
     Py_XDECREF(old_code);
     return 0;
@@ -753,7 +767,9 @@ func_set_name(PyObject *self, PyObject *value, void *Py_UNUSED(ignored))
         return -1;
     }
     Py_BEGIN_CRITICAL_SECTION(op);
+    func_reset_gc_flags(op);
     _PyObject_XSetRefDelayed(&op->func_name, Py_NewRef(value));
+    func_reset_gc_flags(op);
     Py_END_CRITICAL_SECTION();
     return 0;
 }
@@ -779,7 +795,9 @@ func_set_qualname(PyObject *self, PyObject *value, void *Py_UNUSED(ignored))
     }
     handle_func_event(PyFunction_EVENT_MODIFY_QUALNAME, (PyFunctionObject *) op, value);
     Py_BEGIN_CRITICAL_SECTION(op);
+    func_reset_gc_flags(op);
     _PyObject_XSetRefDelayed(&op->func_qualname, Py_NewRef(value));
+    func_reset_gc_flags(op);
     Py_END_CRITICAL_SECTION();
     return 0;
 }
@@ -801,7 +819,9 @@ func_set_doc(PyObject *self, PyObject *value, void *Py_UNUSED(ignored))
     /* Legal to del f.__doc__ or to set it to any object. */
     PyFunctionObject *op = _PyFunction_CAST(self);
     Py_BEGIN_CRITICAL_SECTION(op);
+    func_reset_gc_flags(op);
     _PyObject_XSetRefDelayed(&op->func_doc, Py_XNewRef(value));
+    func_reset_gc_flags(op);
     Py_END_CRITICAL_SECTION();
     return 0;
 }
@@ -823,7 +843,9 @@ func_set_module(PyObject *self, PyObject *value, void *Py_UNUSED(ignored))
     /* Legal to del f.__module__ or to set it to any object. */
     PyFunctionObject *op = _PyFunction_CAST(self);
     Py_BEGIN_CRITICAL_SECTION(op);
+    func_reset_gc_flags(op);
     _PyObject_XSetRefDelayed(&op->func_module, Py_XNewRef(value));
+    func_reset_gc_flags(op);
     Py_END_CRITICAL_SECTION();
     return 0;
 }
@@ -1257,6 +1279,72 @@ func_traverse(PyObject *self, visitproc visit, void *arg)
     Py_VISIT(f->func_annotate);
     Py_VISIT(f->func_typeparams);
     Py_VISIT(f->func_qualname);
+    return 0;
+}
+
+#define FUNC_GC_COMPUTED        1
+// func_name, func_qualname, func_doc and func_module are not GC objects
+#define FUNC_GC_SKIP_STRINGS    2
+// func_code is not tracked
+#define FUNC_GC_SKIP_CODE       4
+
+static inline int
+func_field_is_atomic(PyObject *op)
+{
+    return op == NULL || !PyType_IS_GC(Py_TYPE(op));
+}
+
+static int
+func_compute_gc_flags(PyFunctionObject *f)
+{
+    int flags = FUNC_GC_COMPUTED;
+    if (func_field_is_atomic(f->func_name)
+        && func_field_is_atomic(f->func_qualname)
+        && func_field_is_atomic(f->func_doc)
+        && func_field_is_atomic(f->func_module))
+    {
+        flags |= FUNC_GC_SKIP_STRINGS;
+    }
+    // Only _PyCode_New() tracks code objects, so an untracked code object
+    // stays untracked.
+    if (!_PyObject_GC_IS_TRACKED(f->func_code)) {
+        flags |= FUNC_GC_SKIP_CODE;
+    }
+    FT_ATOMIC_STORE_UINT8_RELAXED(f->_func_gc_flags, (uint8_t)flags);
+    return flags;
+}
+
+/* Traversal used by the cyclic GC. Equivalent to func_traverse() for a
+ * visitor that ignores objects that are not tracked by the GC, but it does
+ * not touch the memory of the fields that are known to be such objects.
+ * A function has its own name, docstring and code object, so visiting them
+ * costs a cache miss each, for objects that the GC then ignores. */
+int
+_PyFunction_TraverseGC(PyObject *self, visitproc visit, void *arg)
+{
+    PyFunctionObject *f = _PyFunction_CAST(self);
+    int flags = FT_ATOMIC_LOAD_UINT8_RELAXED(f->_func_gc_flags);
+    if (flags == 0) {
+        flags = func_compute_gc_flags(f);
+    }
+    if (!(flags & FUNC_GC_SKIP_CODE)) {
+        Py_VISIT(f->func_code);
+    }
+    if (!(flags & FUNC_GC_SKIP_STRINGS)) {
+        Py_VISIT(f->func_module);
+        Py_VISIT(f->func_doc);
+        Py_VISIT(f->func_name);
+        Py_VISIT(f->func_qualname);
+    }
+    Py_VISIT(f->func_globals);
+    Py_VISIT(f->func_builtins);
+    Py_VISIT(f->func_defaults);
+    Py_VISIT(f->func_kwdefaults);
+    Py_VISIT(f->func_dict);
+    Py_VISIT(f->func_closure);
+    Py_VISIT(f->func_annotations);
+    Py_VISIT(f->func_annotate);
+    Py_VISIT(f->func_typeparams);
     return 0;
 }
 

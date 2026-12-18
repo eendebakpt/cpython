@@ -53,6 +53,9 @@ typedef struct {
      *     annotations
      *     vectorcall function pointer */
     uint32_t func_version;
+    /* Cache for the cyclic GC: which fields are known not to need a visit.
+     * Zero means "not computed"; reset when one of the fields is assigned. */
+    uint8_t _func_gc_flags;
 
     /* Invariant:
      *     func_closure contains the bindings for func_code->co_freevars, so

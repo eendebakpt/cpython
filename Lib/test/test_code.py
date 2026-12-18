@@ -1300,6 +1300,32 @@ class CodeWeakRefTest(unittest.TestCase):
         gc_collect()
         self.assertIsNone(coderef())
 
+    @cpython_only
+    @unittest.skipIf(Py_GIL_DISABLED,
+                     "free-threaded build tracks all code objects")
+    def test_gc_tracking(self):
+        # A code object is tracked only if a constant may be part of
+        # a reference cycle.
+        import gc
+
+        def f():
+            def inner():
+                return (1, 'a', (2.0, None)), b'b', ...
+            return inner, 1234.5, "abc"
+
+        code = f.__code__
+        self.assertFalse(gc.is_tracked(code))
+        self.assertFalse(gc.is_tracked(f()[0].__code__))
+        consts = code.co_consts
+        for const in [], {}, ([],), (1, (2, [])), frozenset({1}):
+            with self.subTest(const=const):
+                new = code.replace(co_consts=consts + (const,))
+                self.assertTrue(gc.is_tracked(new))
+                outer = code.replace(co_consts=consts + (new,))
+                self.assertTrue(gc.is_tracked(outer))
+        new = code.replace(co_consts=consts + ((1, ('a', None)), code))
+        self.assertFalse(gc.is_tracked(new))
+
 # Python implementation of location table parsing algorithm
 def read(it):
     return next(it)

@@ -5,6 +5,7 @@
 #include "pycore_dict.h"          // _PyInlineValuesSize()
 #include "pycore_frame.h"         // FRAME_CLEARED
 #include "pycore_freelist.h"      // _PyObject_ClearFreeLists()
+#include "pycore_function.h"      // _PyFunction_TraverseGC()
 #include "pycore_genobject.h"     // _PyGen_GetGeneratorFromFrame()
 #include "pycore_initconfig.h"    // _PyStatus_NO_MEMORY()
 #include "pycore_interp.h"        // PyInterpreterState.gc
@@ -1026,7 +1027,11 @@ update_refs(const mi_heap_t *heap, const mi_heap_area_t *area,
     // Subtract internal references from ob_tid. Objects with ob_tid > 0
     // are directly reachable from outside containers, and so can't be
     // collected.
-    Py_TYPE(op)->tp_traverse(op, visit_decref, NULL);
+    traverseproc traverse = Py_TYPE(op)->tp_traverse;
+    if (traverse == PyFunction_Type.tp_traverse) {
+        traverse = _PyFunction_TraverseGC;
+    }
+    traverse(op, visit_decref, NULL);
     return true;
 }
 
@@ -1048,6 +1053,9 @@ mark_reachable(PyObject *op)
     _PyObjectStack stack = { NULL };
     do {
         traverseproc traverse = Py_TYPE(op)->tp_traverse;
+        if (traverse == PyFunction_Type.tp_traverse) {
+            traverse = _PyFunction_TraverseGC;
+        }
         if (traverse(op, visit_clear_unreachable, &stack) < 0) {
             _PyObjectStack_Clear(&stack);
             return -1;
@@ -1336,8 +1344,13 @@ gc_propagate_alive_prefetch(gc_mark_args_t *args)
                 return -1;
             }
         }
-        else if (traverse(op, gc_mark_enqueue_buffer_visitproc, args) < 0) {
-            return -1;
+        else {
+            if (traverse == PyFunction_Type.tp_traverse) {
+                traverse = _PyFunction_TraverseGC;
+            }
+            if (traverse(op, gc_mark_enqueue_buffer_visitproc, args) < 0) {
+                return -1;
+            }
         }
     }
 }
@@ -1357,6 +1370,9 @@ gc_propagate_alive(gc_mark_args_t *args)
             assert(_PyObject_GC_IS_TRACKED(op));
             assert(gc_is_alive(op));
             traverseproc traverse = Py_TYPE(op)->tp_traverse;
+            if (traverse == PyFunction_Type.tp_traverse) {
+                traverse = _PyFunction_TraverseGC;
+            }
             if (traverse(op, gc_mark_enqueue_no_buffer_visitproc, args) < 0) {
                 return -1;
             }
