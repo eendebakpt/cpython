@@ -4,9 +4,7 @@
 // Distributed under the MIT license (see LICENSE) or alternatively
 // the Boost Software License, Version 1.0.
 
-#if __has_include("zmij-c.h")
-#  include "zmij-c.h"
-#endif
+#include "zmij-c.h"
 
 #include <assert.h>   // assert
 #include <float.h>    // DBL_MANT_DIG
@@ -367,7 +365,13 @@ static inline bool double_is_negative(double_sig_type bits) {
   return bits >> (double_num_bits - 1);
 }
 static inline double_sig_type double_get_sig(double_sig_type bits) {
-  return bits & (double_implicit_bit - 1);
+  double_sig_type mask = double_implicit_bit - 1;
+  // Clang with BMI2 masks with BZHI and loads its bit count with an 8-bit move
+  // that depends on the register's previous value (llvm/llvm-project#34055).
+#if defined(__clang__) && defined(__BMI2__) && ZMIJ_X86_64
+  ZMIJ_ASM(("" : "+r"(mask)));
+#endif
+  return bits & mask;
 }
 static int64_t double_get_exp(double_sig_type bits) {
   return (int64_t)((bits << 1) >> (double_num_sig_bits + 1));
@@ -2542,7 +2546,7 @@ static size_t write_big(writer* w, bigint num, int bin_exp, int precision,
       if (round_up) {
         char* q = p + max_digits - 1;
         // Propagate the carry over trailing nines.
-        while (*q == '9') *q-- = '0';
+        while (q >= p && *q == '9') *q-- = '0';
         // 999.. rolling over to 1000.. adds a significant digit.
         if (q < p) {
           *--p = '1';
@@ -2988,6 +2992,49 @@ static ZMIJ_INLINE char* do_write(uint64_t bin_sig, int64_t bin_exp,
   memcpy(buffer, digits2(dec_exp), 2);
   return buffer + 2;
 #endif  // ZMIJ_USE_EXP_STRING_TABLE
+}
+
+static ZMIJ_INLINE zmij_decimal do_to_decimal(uint64_t bin_sig, int64_t bin_exp,
+                                              bool negative,
+                                              const int num_bits) {
+  const int exp_mask = num_bits == 64 ? double_exp_mask : float_exp_mask;
+  const uint64_t implicit_bit =
+      num_bits == 64 ? double_implicit_bit : float_implicit_bit;
+  zmij_decimal result = {0, 0, negative};
+  if (ZMIJ_UNLIKELY(bin_exp == 0 || bin_exp == exp_mask)) {
+    if (bin_exp != 0) {  // inf or nan
+      result.sig = bin_sig;
+      result.exp = zmij_nonfinite_exp;
+      return result;
+    }
+    if (bin_sig == 0) return result;
+    bin_exp = 1;  // subnormal
+    bin_sig |= implicit_bit;
+  }
+  bool regular = bin_sig != 0;
+  bin_sig ^= implicit_bit;
+  to_decimal_result dec =
+      num_bits == 64
+          ? to_decimal_double(bin_sig, bin_exp, regular, &static_data)
+          : to_decimal_float((uint32_t)bin_sig, bin_exp, regular, &static_data);
+  int last_digit = -(int)dec.has_last_digit & dec.last_digit;
+  result.sig = (uint64_t)dec.sig * 10 + (uint64_t)last_digit;
+  result.exp = dec.exp;
+  return result;
+}
+
+zmij_decimal zmij_to_decimal_f(float value) {
+  uint32_t bits = float_to_bits(value);
+  int64_t bin_exp = float_get_exp(bits);   // binary exponent
+  uint32_t bin_sig = float_get_sig(bits);  // binary significand
+  return do_to_decimal(bin_sig, bin_exp, float_is_negative(bits), 32);
+}
+
+zmij_decimal zmij_to_decimal(double value) {
+  uint64_t bits = double_to_bits(value);
+  int64_t bin_exp = double_get_exp(bits);   // binary exponent
+  uint64_t bin_sig = double_get_sig(bits);  // binary significand
+  return do_to_decimal(bin_sig, bin_exp, double_is_negative(bits), 64);
 }
 
 char* zmij_detail_write_f(float value, char* buffer) {

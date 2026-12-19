@@ -255,9 +255,19 @@ _Py_dg_dtoa(double d, int mode, int ndigits, int *decpt, int *sign,
 
     switch (mode) {
     case 0: {
-        char buf[zmij_double_buffer_size];
-        char *end = zmij_write(buf, sizeof buf, abs_d);
-        return from_text(buf, (size_t)(end - buf), decpt, rve);
+        /* abs_d is finite and nonzero, so sig is 1 to 17 digits. */
+        zmij_decimal dec = zmij_to_decimal(abs_d);
+        char buf[20];
+        char *end = buf + sizeof buf;
+        char *p = end;
+        for (uint64_t sig = dec.sig; sig != 0; sig /= 10) {
+            *--p = (char)('0' + sig % 10);
+        }
+        *decpt = (int)(end - p) + dec.exp;
+        while (end[-1] == '0') {
+            end--;
+        }
+        return dup_digits(p, (size_t)(end - p), rve);
     }
     case 2: {
         int precision = (ndigits < 1 ? 1 : ndigits) - 1;  /* digits after '.' */
