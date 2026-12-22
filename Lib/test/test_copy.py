@@ -2,6 +2,7 @@
 
 import copy
 import copyreg
+import gc
 import weakref
 import abc
 from operator import le, lt, ge, gt, eq, ne, attrgetter
@@ -11,6 +12,7 @@ from test import support
 from test.support import import_helper
 
 py_copy = import_helper.import_fresh_module('copy', blocked=['_copy'])
+c_copy = import_helper.import_fresh_module('copy', fresh=['_copy'])
 
 order_comparisons = le, lt, ge, gt
 equality_comparisons = eq, ne
@@ -968,9 +970,129 @@ class TestCopy:
         self.module.deepcopy([obj, obj, obj])
         self.assertEqual(C.call_count, 1)
 
+    def test_deepcopy_memo_mapping(self):
+        # Any mapping is accepted as memo.
+        class Memo(dict):
+            pass
+        class C:
+            pass
+        c = C()
+        x = [c, (c, [c]), {c: c}]
+        memo = Memo()
+        y = self.module.deepcopy(x, memo=memo)
+        self.assertEqual(len(y), 3)
+        self.assertIsNot(y[0], c)
+        self.assertIs(y[0], y[1][0])
+        self.assertIs(y[0], y[1][1][0])
+        self.assertIs(y[0], y[2][y[0]])
+        self.assertIs(memo[id(c)], y[0])
+        self.assertIs(memo[id(x)], y)
+
+    def test_deepcopy_keywords(self):
+        x = [[1], [2]]
+        y = self.module.deepcopy(x=x)
+        self.assertEqual(y, x)
+        self.assertIsNot(y[0], x[0])
+        memo = {}
+        y = self.module.deepcopy(x=x, memo=memo)
+        self.assertIs(memo[id(x)], y)
+
+    def test_deepcopy_list_changed_size(self):
+        # Items added to or removed from a list while it is copied are
+        # taken into account.
+        class Grow:
+            def __deepcopy__(self, memo):
+                x.append([1])
+                return self
+        x = [Grow()]
+        y = self.module.deepcopy(x)
+        self.assertEqual(y, [x[0], [1]])
+        self.assertIsNot(y[1], x[1])
+
+        class Shrink:
+            def __deepcopy__(self, memo):
+                del x[1:]
+                return self
+        x = [Shrink(), [1], [2]]
+        y = self.module.deepcopy(x)
+        self.assertEqual(y, [x[0]])
+
+    def test_deepcopy_list_memo_during_copy(self):
+        # The copy of a list is in the memo while its items are copied
+        # and holds only the items copied so far.
+        seen = []
+        class C:
+            def __deepcopy__(self, memo):
+                seen.append(list(memo[id(x)]))
+                return self
+        x = [[1], C(), [2]]
+        y = self.module.deepcopy(x)
+        self.assertEqual(seen, [[[1]]])
+        self.assertIs(seen[0][0], y[0])
+
+    @support.cpython_only
+    def test_deepcopy_tuple_not_visible_during_copy(self):
+        # A tuple that is not completely filled must not be reachable
+        # from Python code.
+        referrers = []
+        class C:
+            def __deepcopy__(self, memo):
+                first_copy = memo[id(first)]
+                referrers.extend(r for r in gc.get_referrers(first_copy)
+                                 if type(r) is tuple)
+                return C()
+        first = [1]
+        x = (first, C(), [2])
+        y = self.module.deepcopy(x)
+        self.assertEqual(referrers, [])
+        self.assertEqual(y[0], [1])
+        self.assertIsNot(y[0], first)
+        self.assertTrue(gc.is_tracked(y))
+
+    def test_deepcopy_dict_changed_size(self):
+        x = {}
+        class C:
+            def __deepcopy__(self, memo):
+                x[len(x)] = self
+                return self
+        x[0] = C()
+        with self.assertRaises(RuntimeError):
+            self.module.deepcopy(x)
+
+    def test_deepcopy_deeply_nested(self):
+        x = []
+        for _ in range(100_000):
+            x = [x]
+        with self.assertRaises(RecursionError):
+            self.module.deepcopy(x)
+        x = ()
+        for _ in range(100_000):
+            x = (x, [])
+        with self.assertRaises(RecursionError):
+            self.module.deepcopy(x)
+
 
 class TestCopyPython(TestCopy, unittest.TestCase):
     module = py_copy
+
+
+@unittest.skipUnless(c_copy, 'requires _copy')
+class TestCopyC(TestCopy, unittest.TestCase):
+    module = c_copy
+
+    def test_deepcopy_no_fallback(self):
+        # Lists, tuples and dicts are copied in C, not by the Python
+        # implementation.
+        def fail(x, memo):
+            self.fail(f"Python implementation called for {x!r}")
+        dispatch = self.module._deepcopy_dispatch
+        x = {'str': 's', 'int': 0, 'list': [1, (2, [3])], None: ..., 1.5: {}}
+        with (support.swap_item(dispatch, list, fail),
+              support.swap_item(dispatch, tuple, fail),
+              support.swap_item(dispatch, dict, fail)):
+            y = self.module.deepcopy(x)
+        self.assertEqual(y, x)
+        self.assertIsNot(y['list'], x['list'])
 
 
 class TestReplace(unittest.TestCase):
@@ -1048,7 +1170,8 @@ class TestReplace(unittest.TestCase):
 
 class MiscTestCase(unittest.TestCase):
     def test__all__(self):
-        support.check__all__(self, copy, not_exported={"dispatch_table", "error"})
+        support.check__all__(self, copy, name_of_module=("copy", "_copy"),
+                             not_exported={"dispatch_table", "error"})
 
 def global_foo(x, y): return x+y
 
