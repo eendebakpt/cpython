@@ -1,4 +1,5 @@
 use std::env;
+use std::path::{Path, PathBuf};
 
 /// Print necessary link arguments for the library depending on the build
 /// configuration (static or shared)
@@ -70,6 +71,64 @@ pub fn print_linker_args() {
     }
 
     // Static linker configuration is in cpython-rust-staticlib
+}
+
+/// Emit `cfg`s describing the configuration of the interpreter the module is
+/// built for, so that module crates can mirror the C headers:
+///
+/// * `py_gil_disabled`: free-threaded build (`Py_GIL_DISABLED`)
+/// * `py_debug`: debug build (`Py_DEBUG`, which implies `Py_REF_DEBUG`)
+///
+/// `cargo:rustc-cfg` directives printed by the `cpython-sys` build script only
+/// apply to `cpython-sys` itself, so every crate that needs them has to call
+/// this from its own build script.
+pub fn print_pyconfig_cfgs() {
+    println!("cargo:rerun-if-env-changed=PYTHON_BUILD_DIR");
+    println!("cargo:rerun-if-env-changed=PY_GIL_DISABLED");
+    println!("cargo:rerun-if-env-changed=PY_DEBUG");
+    println!("cargo::rustc-check-cfg=cfg(py_gil_disabled)");
+    println!("cargo::rustc-check-cfg=cfg(py_debug)");
+
+    let pyconfig = read_pyconfig().unwrap_or_default();
+    let defined = |name: &str| {
+        pyconfig.lines().any(|line| {
+            let mut words = line.split_whitespace();
+            words.next() == Some("#define") && words.next() == Some(name)
+        })
+    };
+    let env_truthy =
+        |name: &str| env::var(name).is_ok_and(|value| !value.is_empty() && value != "0");
+
+    if env_truthy("PY_GIL_DISABLED") || defined("Py_GIL_DISABLED") {
+        println!("cargo:rustc-cfg=py_gil_disabled");
+    }
+    if env_truthy("PY_DEBUG") || defined("Py_DEBUG") {
+        println!("cargo:rustc-cfg=py_debug");
+    }
+}
+
+/// Read `pyconfig.h` from the build directory, falling back to the source
+/// tree (in-tree builds, or `cargo` invoked outside of `make`).
+fn read_pyconfig() -> Option<String> {
+    let mut candidates = Vec::new();
+    if let Ok(builddir) = env::var("PYTHON_BUILD_DIR") {
+        candidates.push(PathBuf::from(builddir));
+    }
+    // This crate lives in Modules/cpython-build-helper.
+    if let Some(srcdir) = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+    {
+        candidates.push(srcdir.to_path_buf());
+    }
+    for dir in candidates {
+        let path = dir.join("pyconfig.h");
+        println!("cargo:rerun-if-changed={}", path.display());
+        if let Ok(contents) = std::fs::read_to_string(&path) {
+            return Some(contents);
+        }
+    }
+    None
 }
 
 fn print_link_args(raw: &str, skip_first: bool) {

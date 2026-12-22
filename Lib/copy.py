@@ -163,7 +163,7 @@ def deepcopy(x, memo=None):
 
 _deepcopy_fallback = deepcopy
 try:
-    # The C accelerator handles atomic types, lists, tuples and dicts and
+    # The accelerator (written in Rust) handles atomic types, lists, tuples and dicts and
     # calls _deepcopy_fallback() for everything else.
     from _copy import deepcopy
 except ImportError:

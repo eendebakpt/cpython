@@ -118,6 +118,7 @@
 ############################################################################
 # Rust modules
 #
+@MODULE__COPY_TRUE@_copy _copy/Cargo.toml _copy/src/lib.rs
 
 ############################################################################
 # Modules with some UNIX dependencies

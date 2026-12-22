@@ -691,6 +691,8 @@ MODULE_BINASCII_FALSE
 MODULE_BINASCII_TRUE
 MODULE_ZLIB_FALSE
 MODULE_ZLIB_TRUE
+MODULE__COPY_FALSE
+MODULE__COPY_TRUE
 MODULE__UUID_FALSE
 MODULE__UUID_TRUE
 MODULE__TKINTER_FALSE
@@ -38260,6 +38262,47 @@ printf "%s\n" "$py_cv_module__uuid" >&6; }
 
 
 
+  { printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking for stdlib extension module _copy" >&5
+printf %s "checking for stdlib extension module _copy... " >&6; }
+        if test "$py_cv_module__copy" != "n/a"
+then :
+
+    if test "$HAVE_CARGO" = yes
+then :
+  if test "$HAVE_CARGO" = yes
+then :
+  py_cv_module__copy=yes
+else case e in #(
+  e) py_cv_module__copy=missing ;;
+esac
+fi
+else case e in #(
+  e) py_cv_module__copy=disabled ;;
+esac
+fi
+
+fi
+  as_fn_append MODULE_BLOCK "MODULE__COPY_STATE=$py_cv_module__copy$as_nl"
+  if test "x$py_cv_module__copy" = xyes
+then :
+
+
+
+
+fi
+   if test "$py_cv_module__copy" = yes; then
+  MODULE__COPY_TRUE=
+  MODULE__COPY_FALSE='#'
+else
+  MODULE__COPY_TRUE='#'
+  MODULE__COPY_FALSE=
+fi
+
+  { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: $py_cv_module__copy" >&5
+printf "%s\n" "$py_cv_module__copy" >&6; }
+
+
+
   { printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking for stdlib extension module zlib" >&5
 printf %s "checking for stdlib extension module zlib... " >&6; }
         if test "$py_cv_module_zlib" != "n/a"
@@ -39561,6 +39604,10 @@ Usually this means the macro was only invoked conditionally." "$LINENO" 5
 fi
 if test -z "${MODULE__UUID_TRUE}" && test -z "${MODULE__UUID_FALSE}"; then
   as_fn_error $? "conditional \"MODULE__UUID\" was never defined.
+Usually this means the macro was only invoked conditionally." "$LINENO" 5
+fi
+if test -z "${MODULE__COPY_TRUE}" && test -z "${MODULE__COPY_FALSE}"; then
+  as_fn_error $? "conditional \"MODULE__COPY\" was never defined.
 Usually this means the macro was only invoked conditionally." "$LINENO" 5
 fi
 if test -z "${MODULE_ZLIB_TRUE}" && test -z "${MODULE_ZLIB_FALSE}"; then

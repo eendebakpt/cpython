@@ -5,6 +5,7 @@ edition = "2024"
 rust-version.workspace = true
 
 [dependencies]
+_copy = { path = "../_copy" }
 
 [lib]
 name = "cpython_rust_staticlib"

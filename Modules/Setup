@@ -182,6 +182,7 @@ PYTHONPATH=$(COREPYTHONPATH)
 #_codecs_tw cjkcodecs/_codecs_tw.c
 #_multibytecodec cjkcodecs/multibytecodec.c
 #unicodedata unicodedata.c
+#_copy _copy/Cargo.toml _copy/src/lib.rs lib_copy.a
 
 # Modules with some UNIX dependencies
 
