@@ -1395,6 +1395,7 @@ extern "C" {
     INIT_ID(__conditional_annotations__), \
     INIT_ID(__contains__), \
     INIT_ID(__ctypes_from_outparam__), \
+    INIT_ID(__deepcopy__), \
     INIT_ID(__del__), \
     INIT_ID(__delattr__), \
     INIT_ID(__delete__), \
@@ -1562,6 +1563,7 @@ extern "C" {
     INIT_ID(_loop), \
     INIT_ID(_needs_com_addref_), \
     INIT_ID(_only_immortal), \
+    INIT_ID(_reconstruct), \
     INIT_ID(_restype_), \
     INIT_ID(_showwarnmsg), \
     INIT_ID(_shutdown), \

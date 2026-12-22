@@ -108,6 +108,7 @@ _PyStaticObjects_CheckAll(PyInterpreterState *interp) {
     _PyStaticObject_CheckUnicodeSingleton((PyObject *)&_Py_ID(__conditional_annotations__), "__conditional_annotations__", 27);
     _PyStaticObject_CheckUnicodeSingleton((PyObject *)&_Py_ID(__contains__), "__contains__", 12);
     _PyStaticObject_CheckUnicodeSingleton((PyObject *)&_Py_ID(__ctypes_from_outparam__), "__ctypes_from_outparam__", 24);
+    _PyStaticObject_CheckUnicodeSingleton((PyObject *)&_Py_ID(__deepcopy__), "__deepcopy__", 12);
     _PyStaticObject_CheckUnicodeSingleton((PyObject *)&_Py_ID(__del__), "__del__", 7);
     _PyStaticObject_CheckUnicodeSingleton((PyObject *)&_Py_ID(__delattr__), "__delattr__", 11);
     _PyStaticObject_CheckUnicodeSingleton((PyObject *)&_Py_ID(__delete__), "__delete__", 10);
@@ -275,6 +276,7 @@ _PyStaticObjects_CheckAll(PyInterpreterState *interp) {
     _PyStaticObject_CheckUnicodeSingleton((PyObject *)&_Py_ID(_loop), "_loop", 5);
     _PyStaticObject_CheckUnicodeSingleton((PyObject *)&_Py_ID(_needs_com_addref_), "_needs_com_addref_", 18);
     _PyStaticObject_CheckUnicodeSingleton((PyObject *)&_Py_ID(_only_immortal), "_only_immortal", 14);
+    _PyStaticObject_CheckUnicodeSingleton((PyObject *)&_Py_ID(_reconstruct), "_reconstruct", 12);
     _PyStaticObject_CheckUnicodeSingleton((PyObject *)&_Py_ID(_restype_), "_restype_", 9);
     _PyStaticObject_CheckUnicodeSingleton((PyObject *)&_Py_ID(_showwarnmsg), "_showwarnmsg", 12);
     _PyStaticObject_CheckUnicodeSingleton((PyObject *)&_Py_ID(_shutdown), "_shutdown", 9);

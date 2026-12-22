@@ -1,5 +1,6 @@
 /* C accelerator for copy.deepcopy(): copies atomic objects and exact lists,
-   dicts and tuples; everything else goes to copy._deepcopy_fallback(). */
+   dicts and tuples, and calls __deepcopy__() and __reduce_ex__();
+   everything else goes to copy._deepcopy_fallback(). */
 
 #ifndef Py_BUILD_CORE_BUILTIN
 #  define Py_BUILD_CORE_MODULE 1
@@ -20,7 +21,10 @@ module _copy
 /*[clinic end generated code: output=da39a3ee5e6b4b0d input=b34c1b75f49dbfff]*/
 
 typedef struct {
-    PyObject *fallback;  // copy._deepcopy_fallback
+    PyObject *copy_module;        // the copy module
+    PyObject *fallback;           // copy._deepcopy_fallback
+    PyObject *deepcopy_dispatch;  // copy._deepcopy_dispatch
+    PyObject *dispatch_table;     // copyreg.dispatch_table
 } copy_state;
 
 static inline copy_state *
@@ -232,6 +236,95 @@ deepcopy_tuple(PyObject *module, PyObject *x, PyObject *memo, PyObject *key)
     return y;
 }
 
+// Copy an object that is not handled in C, as copy.py does.
+static PyObject *
+deepcopy_object(PyObject *module, PyObject *x, PyObject *memo, PyObject *key)
+{
+    copy_state *state = get_copy_state(module);
+    PyObject *tp = (PyObject *)Py_TYPE(x);
+
+    // Classes and types with a registered copier or reductor are left to
+    // the Python implementation.
+    int rc = PyType_Check(x);
+    if (rc == 0) {
+        rc = PySequence_Contains(state->deepcopy_dispatch, tp);
+    }
+    if (rc == 0) {
+        rc = PySequence_Contains(state->dispatch_table, tp);
+    }
+    if (rc < 0) {
+        return NULL;
+    }
+    if (rc) {
+        return deepcopy_fallback(module, x, memo);
+    }
+
+    PyObject *y;
+    PyObject *copier;
+    if (PyObject_GetOptionalAttr(x, &_Py_ID(__deepcopy__), &copier) < 0) {
+        return NULL;
+    }
+    if (copier != NULL && copier != Py_None) {
+        y = PyObject_CallOneArg(copier, memo);
+        Py_DECREF(copier);
+    }
+    else {
+        Py_XDECREF(copier);
+        PyObject *reductor;
+        if (PyObject_GetOptionalAttr(x, &_Py_ID(__reduce_ex__), &reductor) < 0) {
+            return NULL;
+        }
+        if (reductor == NULL || reductor == Py_None) {
+            Py_XDECREF(reductor);
+            return deepcopy_fallback(module, x, memo);
+        }
+        PyObject *protocol = PyLong_FromLong(4);
+        if (protocol == NULL) {
+            Py_DECREF(reductor);
+            return NULL;
+        }
+        PyObject *rv = PyObject_CallOneArg(reductor, protocol);
+        Py_DECREF(protocol);
+        Py_DECREF(reductor);
+        if (rv == NULL) {
+            return NULL;
+        }
+        if (PyUnicode_Check(rv)) {
+            y = Py_NewRef(x);
+        }
+        else {
+            // copy._reconstruct(x, memo, *rv)
+            y = NULL;
+            PyObject *args = PyTuple_Pack(2, x, memo);
+            PyObject *rv_tuple = PySequence_Tuple(rv);
+            if (args != NULL && rv_tuple != NULL) {
+                Py_SETREF(args, PySequence_Concat(args, rv_tuple));
+            }
+            else {
+                Py_CLEAR(args);
+            }
+            Py_XDECREF(rv_tuple);
+            if (args != NULL) {
+                PyObject *reconstruct = PyObject_GetAttr(
+                    state->copy_module, &_Py_ID(_reconstruct));
+                if (reconstruct != NULL) {
+                    y = PyObject_Call(reconstruct, args, NULL);
+                    Py_DECREF(reconstruct);
+                }
+                Py_DECREF(args);
+            }
+        }
+        Py_DECREF(rv);
+    }
+
+    if (y != NULL && y != x
+        && (PyDict_SetItem(memo, key, y) < 0 || memo_keep_alive(memo, x) < 0))
+    {
+        Py_CLEAR(y);
+    }
+    return y;
+}
+
 static PyObject *
 do_deepcopy(PyObject *module, PyObject *x, PyObject *memo)
 {
@@ -239,11 +332,6 @@ do_deepcopy(PyObject *module, PyObject *x, PyObject *memo)
 
     if (is_atomic(x)) {
         return Py_NewRef(x);
-    }
-
-    PyTypeObject *tp = Py_TYPE(x);
-    if (tp != &PyList_Type && tp != &PyDict_Type && tp != &PyTuple_Type) {
-        return deepcopy_fallback(module, x, memo);
     }
 
     PyObject *key = PyLong_FromVoidPtr(x);  // id(x)
@@ -255,6 +343,13 @@ do_deepcopy(PyObject *module, PyObject *x, PyObject *memo)
     if (PyDict_GetItemRef(memo, key, &y) != 0) {
         Py_DECREF(key);
         return y;  // already copied, or NULL on error
+    }
+
+    PyTypeObject *tp = Py_TYPE(x);
+    if (tp != &PyList_Type && tp != &PyDict_Type && tp != &PyTuple_Type) {
+        y = deepcopy_object(module, x, memo, key);
+        Py_DECREF(key);
+        return y;
     }
 
     if (Py_EnterRecursiveCall(" in deepcopy")) {
@@ -323,16 +418,36 @@ copy_exec(PyObject *module)
 {
     copy_state *state = get_copy_state(module);
     // Usually the partially initialized copy module, which imports _copy.
-    state->fallback = PyImport_ImportModuleAttrString("copy",
-                                                      "_deepcopy_fallback");
-    return state->fallback == NULL ? -1 : 0;
+    state->copy_module = PyImport_ImportModule("copy");
+    if (state->copy_module == NULL) {
+        return -1;
+    }
+    state->fallback = PyObject_GetAttrString(state->copy_module,
+                                             "_deepcopy_fallback");
+    if (state->fallback == NULL) {
+        return -1;
+    }
+    state->deepcopy_dispatch = PyObject_GetAttrString(state->copy_module,
+                                                      "_deepcopy_dispatch");
+    if (state->deepcopy_dispatch == NULL) {
+        return -1;
+    }
+    state->dispatch_table = PyImport_ImportModuleAttrString("copyreg",
+                                                            "dispatch_table");
+    if (state->dispatch_table == NULL) {
+        return -1;
+    }
+    return 0;
 }
 
 static int
 copy_traverse(PyObject *module, visitproc visit, void *arg)
 {
     copy_state *state = get_copy_state(module);
+    Py_VISIT(state->copy_module);
     Py_VISIT(state->fallback);
+    Py_VISIT(state->deepcopy_dispatch);
+    Py_VISIT(state->dispatch_table);
     return 0;
 }
 
@@ -340,7 +455,10 @@ static int
 copy_clear(PyObject *module)
 {
     copy_state *state = get_copy_state(module);
+    Py_CLEAR(state->copy_module);
     Py_CLEAR(state->fallback);
+    Py_CLEAR(state->deepcopy_dispatch);
+    Py_CLEAR(state->dispatch_table);
     return 0;
 }
 

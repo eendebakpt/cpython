@@ -988,6 +988,32 @@ class TestCopy:
         self.assertIs(memo[id(c)], y[0])
         self.assertIs(memo[id(x)], y)
 
+    def test_deepcopy_deepcopy_none(self):
+        # __deepcopy__ = None is ignored.
+        class C:
+            __deepcopy__ = None
+            def __init__(self, foo):
+                self.foo = foo
+        x = C([42])
+        y = self.module.deepcopy(x)
+        self.assertIsNot(y, x)
+        self.assertEqual(y.foo, x.foo)
+        self.assertIsNot(y.foo, x.foo)
+
+    def test_deepcopy_reduce_ex_list(self):
+        # __reduce_ex__() can return any iterable.
+        class C:
+            def __init__(self, foo):
+                self.foo = foo
+            def __reduce_ex__(self, proto):
+                return [C, (self.foo,)]
+        x = C([42])
+        y = self.module.deepcopy([x, x])
+        self.assertIs(y[0], y[1])
+        self.assertIsNot(y[0], x)
+        self.assertEqual(y[0].foo, x.foo)
+        self.assertIsNot(y[0].foo, x.foo)
+
     def test_deepcopy_keywords(self):
         x = [[1], [2]]
         y = self.module.deepcopy(x=x)
