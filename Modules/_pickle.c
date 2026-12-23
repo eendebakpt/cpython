@@ -13,7 +13,7 @@
 #include "pycore_ceval.h"         // _Py_EnterRecursiveCall()
 #include "pycore_critical_section.h" // Py_BEGIN_CRITICAL_SECTION()
 #include "pycore_dict.h"          // _PyDict_SetItem_Take2()
-#include "pycore_list.h"          // _PyList_ExtendTakeRefs()
+#include "pycore_list.h"          // _PyList_AppendTakeRef()
 #include "pycore_long.h"          // _PyLong_AsByteArray()
 #include "pycore_moduleobject.h"  // _PyModule_GetState()
 #include "pycore_object.h"        // _PyNone_Type
@@ -6964,19 +6964,26 @@ do_append(PickleState *state, UnpicklerObject *self, Py_ssize_t x)
     list = self->stack->data[x - 1];
 
     if (PyList_CheckExact(list)) {
-        int ret;
+        int ret = 0;
 
         /* Move the items from the stack straight into the list. */
         Py_BEGIN_CRITICAL_SECTION(list);
-        ret = _PyList_ExtendTakeRefs((PyListObject *)list,
-                                     self->stack->data + x, len - x);
+        for (i = x; i < len; i++) {
+            ret = _PyList_AppendTakeRef((PyListObject *)list,
+                                        self->stack->data[i]);
+            if (ret < 0) {
+                break;
+            }
+        }
         Py_END_CRITICAL_SECTION();
         if (ret < 0) {
-            Pdata_clear(self->stack, x);
-            return -1;
+            /* The reference to item i was released by the failed append. */
+            for (i++; i < len; i++) {
+                Py_DECREF(self->stack->data[i]);
+            }
         }
         Py_SET_SIZE(self->stack, x);
-        return 0;
+        return ret;
     }
     else {
         PyObject *extend_func;

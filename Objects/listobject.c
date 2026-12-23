@@ -1387,38 +1387,6 @@ list_extend_fast(PyListObject *self, PyObject *iterable, int can_shrink)
     return 0;
 }
 
-// Append the n objects of the items array to the list.  On success the list
-// takes over the references; on failure they are left with the caller.
-// In the free-threaded build the caller should lock self if it can be
-// shared with other threads.
-int
-_PyList_ExtendTakeRefs(PyListObject *self, PyObject *const *items, Py_ssize_t n)
-{
-    assert(n >= 0);
-    if (n == 0) {
-        return 0;
-    }
-
-    Py_ssize_t m = Py_SIZE(self);
-    assert(m < PY_SSIZE_T_MAX - n);
-    if (self->ob_item == NULL) {
-        if (list_preallocate_exact(self, n) < 0) {
-            return -1;
-        }
-        Py_SET_SIZE(self, n);
-    }
-    else if (list_resize(self, m + n, 1) < 0) {
-        return -1;
-    }
-
-    PyObject **dest = self->ob_item + m;
-    for (Py_ssize_t i = 0; i < n; i++) {
-        assert(items[i] != NULL);
-        FT_ATOMIC_STORE_PTR_RELEASE(dest[i], items[i]);
-    }
-    return 0;
-}
-
 static int
 list_extend_iter_lock_held(PyListObject *self, PyObject *iterable,
                            int can_shrink)
