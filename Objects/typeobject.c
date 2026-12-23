@@ -6340,19 +6340,13 @@ should_assign_version_tag(PyTypeObject *type, PyObject *name, unsigned int versi
         && MCACHE_CACHEABLE_NAME(name));
 }
 
-unsigned int
-_PyType_LookupStackRefAndVersion(PyTypeObject *type, PyObject *name, _PyStackRef *out)
+/* Slow path of _PyType_LookupStackRefAndVersion(): the name was not found in
+   the type cache.  Kept out of line so that the cache hit path does not pay
+   for the stack frame needed by the MRO walk. */
+static Py_NO_INLINE unsigned int
+type_lookup_cache_miss(PyTypeObject *type, PyObject *name, _PyStackRef *out)
 {
     int cacheable = MCACHE_CACHEABLE_NAME(name);
-    if (cacheable) {
-        struct _PyTypeCacheLookupResult r = _PyTypeCache_Lookup(type, name);
-        if (r.cache_hit) {
-            OBJECT_STAT_INC_COND(type_cache_hits, !is_dunder_name(name));
-            OBJECT_STAT_INC_COND(type_cache_dunder_hits, is_dunder_name(name));
-            *out = r.value;
-            return r.version_tag;
-        }
-    }
     OBJECT_STAT_INC_COND(type_cache_misses, !is_dunder_name(name));
     OBJECT_STAT_INC_COND(type_cache_dunder_misses, is_dunder_name(name));
 
@@ -6392,6 +6386,21 @@ _PyType_LookupStackRefAndVersion(PyTypeObject *type, PyObject *name, _PyStackRef
     }
 
     return version_tag;
+}
+
+unsigned int
+_PyType_LookupStackRefAndVersion(PyTypeObject *type, PyObject *name, _PyStackRef *out)
+{
+    if (MCACHE_CACHEABLE_NAME(name)) {
+        struct _PyTypeCacheLookupResult r = _PyTypeCache_Lookup(type, name);
+        if (r.cache_hit) {
+            OBJECT_STAT_INC_COND(type_cache_hits, !is_dunder_name(name));
+            OBJECT_STAT_INC_COND(type_cache_dunder_hits, is_dunder_name(name));
+            *out = r.value;
+            return r.version_tag;
+        }
+    }
+    return type_lookup_cache_miss(type, name, out);
 }
 
 /* Internal API to look for a name through the MRO.
