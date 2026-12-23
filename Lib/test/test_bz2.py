@@ -256,6 +256,29 @@ class BZ2FileTest(BaseTest):
         with BZ2File(self.filename) as bz2f:
             self.assertEqual(list(iter(bz2f)), self.TEXT_LINES)
 
+    def testIteratorUnreferencedFile(self):
+        # The file object must stay alive while it is iterated over.
+        self.createTempFile()
+        self.assertEqual([line for line in BZ2File(self.filename)],
+                         self.TEXT_LINES)
+
+    def testAbandonedIterator(self):
+        # An abandoned iterator must not close the file.
+        self.createTempFile()
+        with BZ2File(self.filename) as bz2f:
+            for line in bz2f:
+                break
+            self.assertEqual(line, self.TEXT_LINES[0])
+            self.assertEqual(bz2f.readline(), self.TEXT_LINES[1])
+
+    def testIteratorBadFile(self):
+        self.createTempFile()
+        bz2f = BZ2File(self.filename)
+        bz2f.close()
+        self.assertRaises(ValueError, next, bz2f)
+        with BZ2File(BytesIO(), "w") as bz2f:
+            self.assertRaises(io.UnsupportedOperation, next, bz2f)
+
     def testIteratorMultiStream(self):
         self.createTempFile(streams=5)
         with BZ2File(self.filename) as bz2f:

@@ -484,6 +484,14 @@ class GzipFile(_streams.BaseStream):
         self._check_not_closed()
         return self._buffer.readline(size)
 
+    def __iter__(self):
+        # Iterate over the underlying buffer instead of calling readline()
+        # for each line.  The generator keeps the file object alive.
+        self._check_not_closed()
+        # Not "yield from": closing the generator must not close the buffer.
+        for line in self._buffer:
+            yield line
+
     def __del__(self):
         if self.mode == WRITE and not self.closed:
             import warnings

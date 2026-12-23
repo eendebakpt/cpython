@@ -2653,6 +2653,14 @@ class FileTestCase(unittest.TestCase):
             with self.assertRaises(io.UnsupportedOperation):
                 f.truncate(200)
 
+    def test_zstdfile_abandoned_iterator(self):
+        # An abandoned iterator must not close the file.
+        with ZstdFile(io.BytesIO(COMPRESSED_THIS_FILE)) as f:
+            for line in f:
+                break
+            self.assertFalse(f.closed)
+            f.readline()
+
     def test_zstdfile_iter_issue45475(self):
         lines = [l for l in ZstdFile(io.BytesIO(COMPRESSED_THIS_FILE))]
         self.assertGreater(len(lines), 0)

@@ -273,6 +273,34 @@ class TestGzip(BaseTest):
                 self.assertTrue(len(L) <= line_length)
                 line_length = (line_length + 1) % 50
 
+    def test_iterator(self):
+        self.test_write()
+        lines = (data1 * 50).splitlines(keepends=True)
+        with gzip.GzipFile(self.filename, 'rb') as f:
+            self.assertEqual(list(iter(f)), lines)
+        with gzip.GzipFile(self.filename, 'rb') as f:
+            self.assertEqual(next(f), lines[0])
+            self.assertEqual(f.readline(), lines[1])
+            self.assertEqual(next(f), lines[2])
+            # An abandoned iterator must not close the file.
+            for line in f:
+                break
+            self.assertEqual(line, lines[3])
+            self.assertEqual(f.readline(), lines[4])
+            f.read()
+            self.assertRaises(StopIteration, next, f)
+        # The file object must stay alive while it is iterated over.
+        self.assertEqual([line for line in gzip.GzipFile(self.filename)],
+                         lines)
+
+    def test_iterator_bad_file(self):
+        self.test_write()
+        f = gzip.GzipFile(self.filename, 'rb')
+        f.close()
+        self.assertRaises(ValueError, next, f)
+        with gzip.GzipFile(fileobj=io.BytesIO(), mode='wb') as f:
+            self.assertRaises(io.UnsupportedOperation, next, f)
+
     def test_readlines(self):
         self.test_write()
         # Try .readlines()

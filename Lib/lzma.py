@@ -239,6 +239,14 @@ class LZMAFile(_streams.BaseStream):
         self._check_can_read()
         return self._buffer.readline(size)
 
+    def __iter__(self):
+        # Iterate over the underlying buffer instead of calling readline()
+        # for each line.  The generator keeps the file object alive.
+        self._check_can_read()
+        # Not "yield from": closing the generator must not close the buffer.
+        for line in self._buffer:
+            yield line
+
     def write(self, data):
         """Write a bytes object to the file.
 

@@ -1138,6 +1138,31 @@ class FileTestCase(unittest.TestCase):
                       format=lzma.FORMAT_RAW, filters=FILTERS_RAW_2) as f:
             self.assertListEqual(list(iter(f)), lines)
 
+    def test_iterator_mixed_with_reads(self):
+        with BytesIO(INPUT) as f:
+            lines = f.readlines()
+        with LZMAFile(BytesIO(COMPRESSED_XZ)) as f:
+            self.assertEqual(next(f), lines[0])
+            self.assertEqual(f.readline(), lines[1])
+            self.assertEqual(next(f), lines[2])
+            # An abandoned iterator must not close the file.
+            for line in f:
+                break
+            self.assertEqual(line, lines[3])
+            self.assertEqual(f.readline(), lines[4])
+            f.read()
+            self.assertRaises(StopIteration, next, f)
+        # The file object must stay alive while it is iterated over.
+        self.assertListEqual(
+            [line for line in LZMAFile(BytesIO(COMPRESSED_XZ))], lines)
+
+    def test_iterator_bad_file(self):
+        f = LZMAFile(BytesIO(COMPRESSED_XZ))
+        f.close()
+        self.assertRaises(ValueError, next, f)
+        with LZMAFile(BytesIO(), "w") as f:
+            self.assertRaises(UnsupportedOperation, next, f)
+
     def test_readline(self):
         with BytesIO(INPUT) as f:
             lines = f.readlines()
