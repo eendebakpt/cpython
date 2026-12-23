@@ -1101,8 +1101,10 @@ _Pickler_OpcodeBoundary(PicklerObject *self)
     return 0;
 }
 
-static Py_ssize_t
-_Pickler_Write(PicklerObject *self, const char *s, Py_ssize_t data_len)
+/* Slow path of _Pickler_Write(): start a new frame and/or grow the output
+   buffer before copying the data. */
+static Py_NO_INLINE Py_ssize_t
+_Pickler_WriteSlow(PicklerObject *self, const char *s, Py_ssize_t data_len)
 {
     Py_ssize_t i, n, required;
     char *buffer;
@@ -1149,6 +1151,25 @@ _Pickler_Write(PicklerObject *self, const char *s, Py_ssize_t data_len)
     }
     self->output_len += data_len;
     return data_len;
+}
+
+/* Append data_len bytes to the output buffer.  Most writes are a few bytes
+   (an opcode and a short argument) into a buffer that has room and, when
+   framing, an open frame: handle those inline. */
+static inline Py_ssize_t
+_Pickler_Write(PicklerObject *self, const char *s, Py_ssize_t data_len)
+{
+    assert(s != NULL);
+    assert(data_len >= 0);
+    if (!(self->framing && self->frame_start == -1)
+        && data_len <= self->max_output_len - self->output_len)
+    {
+        memcpy(PyBytes_AS_STRING(self->output_buffer) + self->output_len,
+               s, data_len);
+        self->output_len += data_len;
+        return data_len;
+    }
+    return _Pickler_WriteSlow(self, s, data_len);
 }
 
 static PicklerObject *
