@@ -1164,8 +1164,16 @@ _Pickler_Write(PicklerObject *self, const char *s, Py_ssize_t data_len)
     if (!(self->framing && self->frame_start == -1)
         && data_len <= self->max_output_len - self->output_len)
     {
-        memcpy(PyBytes_AS_STRING(self->output_buffer) + self->output_len,
-               s, data_len);
+        char *buffer = PyBytes_AS_STRING(self->output_buffer) + self->output_len;
+        if (data_len < 8) {
+            /* This is faster than memcpy when the string is short. */
+            for (Py_ssize_t i = 0; i < data_len; i++) {
+                buffer[i] = s[i];
+            }
+        }
+        else {
+            memcpy(buffer, s, data_len);
+        }
         self->output_len += data_len;
         return data_len;
     }
