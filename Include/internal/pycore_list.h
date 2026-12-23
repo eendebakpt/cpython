@@ -55,6 +55,11 @@ _PyList_AppendTakeRef(PyListObject *self, PyObject *newitem)
     return _PyList_AppendTakeRefListResize(self, newitem);
 }
 
+// Append n objects to the list, taking over their references on success.
+// Export for '_pickle' shared extension.
+PyAPI_FUNC(int)
+_PyList_ExtendTakeRefs(PyListObject *self, PyObject *const *items, Py_ssize_t n);
+
 // Repeat the bytes of a buffer in place
 static inline void
 _Py_memory_repeat(char* dest, Py_ssize_t len_dest, Py_ssize_t len_src)

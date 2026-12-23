@@ -13,6 +13,7 @@
 #include "pycore_ceval.h"         // _Py_EnterRecursiveCall()
 #include "pycore_critical_section.h" // Py_BEGIN_CRITICAL_SECTION()
 #include "pycore_dict.h"          // _PyDict_SetItem_Take2()
+#include "pycore_list.h"          // _PyList_ExtendTakeRefs()
 #include "pycore_long.h"          // _PyLong_AsByteArray()
 #include "pycore_moduleobject.h"  // _PyModule_GetState()
 #include "pycore_object.h"        // _PyNone_Type
@@ -6963,16 +6964,19 @@ do_append(PickleState *state, UnpicklerObject *self, Py_ssize_t x)
     list = self->stack->data[x - 1];
 
     if (PyList_CheckExact(list)) {
-        Py_ssize_t list_len;
         int ret;
 
-        slice = Pdata_poplist(self->stack, x);
-        if (!slice)
+        /* Move the items from the stack straight into the list. */
+        Py_BEGIN_CRITICAL_SECTION(list);
+        ret = _PyList_ExtendTakeRefs((PyListObject *)list,
+                                     self->stack->data + x, len - x);
+        Py_END_CRITICAL_SECTION();
+        if (ret < 0) {
+            Pdata_clear(self->stack, x);
             return -1;
-        list_len = PyList_GET_SIZE(list);
-        ret = PyList_SetSlice(list, list_len, list_len, slice);
-        Py_DECREF(slice);
-        return ret;
+        }
+        Py_SET_SIZE(self->stack, x);
+        return 0;
     }
     else {
         PyObject *extend_func;
