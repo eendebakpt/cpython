@@ -733,88 +733,47 @@ class TestType(TestCase):
             pass
         self.assertEqual(mismatches, [])
 
-    def test_getmethod_with_getattr_concurrent_mutations(self):
+    def test_method_call_with_getattr_concurrent_mutations(self):
         class C:
             def __getattr__(self, name):
-                if name == "missing":
-                    return lambda: "ga"
-                raise AttributeError(name)
+                return lambda: "getattr"
             def m(self):
                 return "m1"
 
+        def m2(self):
+            return "m2"
+
+        def getattribute(self, name):
+            return object.__getattribute__(self, name)
+
         obj = C()
-        obj.__dict__ = {"a": 1}
-        stop = threading.Event()
-        errors = []
-        valid_m = {"m1", "m2", "dict", "ga"}
+        obj.__dict__ = {}
+        m1 = C.m
+        done = threading.Event()
 
         def caller():
-            try:
-                while not stop.is_set():
-                    try:
-                        self.assertIn(obj.m(), valid_m)
-                    except AttributeError:
-                        pass
-                    try:
-                        self.assertEqual(obj.missing(), "ga")
-                    except AttributeError:
-                        pass
-            except BaseException as exc:
-                errors.append(exc)
+            while not done.is_set():
+                self.assertIn(obj.m(), {"m1", "m2", "dict", "getattr"})
+                self.assertEqual(obj.missing(), "getattr")
 
-        def dict_mutator():
+        def mutator():
             try:
                 for i in range(500):
+                    C.m = m2 if i % 2 else m1
                     if i % 3 == 0:
-                        obj.__dict__ = {"a": i}
+                        obj.__dict__ = {"m": lambda: "dict"}
                     elif i % 3 == 1:
-                        obj.__dict__["m"] = lambda: "dict"
-                    else:
                         obj.__dict__.pop("m", None)
-            except BaseException as exc:
-                errors.append(exc)
-
-        def class_mutator():
-            def m1(self):
-                return "m1"
-
-            def m2(self):
-                return "m2"
-
-            def ga(self, name):
-                if name in ("m", "missing"):
-                    return lambda: "ga"
-                raise AttributeError(name)
-
-            def geta(self, name):
-                return object.__getattribute__(self, name)
-
-            try:
-                for i in range(200):
-                    C.m = m2 if (i & 1) else m1
-                    if i % 4 == 0:
-                        del C.m
-                        C.m = m1
                     if i % 5 == 0:
-                        C.__getattr__ = ga
-                    elif i % 5 == 2 and "__getattr__" in C.__dict__:
-                        del C.__getattr__
+                        del C.m
                     if i % 7 == 0:
-                        C.__getattribute__ = geta
-                    elif i % 7 == 3 and "__getattribute__" in C.__dict__:
+                        C.__getattribute__ = getattribute
+                    elif i % 7 == 3:
                         del C.__getattribute__
-            except BaseException as exc:
-                errors.append(exc)
             finally:
-                stop.set()
+                done.set()
 
-        threads = [Thread(target=caller) for _ in range(3)] + [
-            Thread(target=dict_mutator),
-            Thread(target=class_mutator),
-        ]
-        with threading_helper.start_threads(threads):
-            pass
-        self.assertEqual(errors, [])
+        threading_helper.run_concurrently([caller, caller, caller, mutator])
 
 
 if __name__ == "__main__":

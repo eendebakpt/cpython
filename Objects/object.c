@@ -1751,57 +1751,35 @@ _PyObject_GetMethod(PyObject *obj, PyObject *name, PyObject **method)
     return 0;
 }
 
-static inline int
-method_via_getattr(PyObject *obj, PyObject *name,
-                   _PyStackRef *self, _PyStackRef *method)
+// Look up `name` on a type that uses _Py_slot_tp_getattr_hook(). Set `*method`
+// and return true if it is a method descriptor and __getattribute__ is not
+// overridden. __getattr__ is then only called if the lookup fails, which it
+// cannot for a method, so the type can be treated like one that uses
+// PyObject_GenericGetAttr(). See also analyze_descriptor_load().
+static bool
+lookup_method_with_getattr_hook(PyThreadState *ts, PyTypeObject *tp,
+                                PyObject *name, _PyStackRef *method)
 {
-    assert(PyStackRef_IsNull(*method));
-    PyObject *res = PyObject_GetAttr(obj, name);
-    PyStackRef_CLEAR(*self);
-    if (res != NULL) {
-        *method = PyStackRef_FromPyObjectSteal(res);
-        return 0;
-    }
-    return -1;
-}
-
-static inline bool
-lookup_hook_class_method(PyThreadState *ts, PyTypeObject *tp,
-                         PyObject *name, _PyStackRef *method)
-{
-    assert(PyStackRef_IsNull(*method));
-    if (!PyUnicode_CheckExact(name) || !PyUnicode_CHECK_INTERNED(name)) {
-        return false;
-    }
-    unsigned int tp_version =
-        _PyType_LookupStackRefAndVersion(tp, name, method);
+    unsigned int version = _PyType_LookupStackRefAndVersion(tp, name, method);
     PyObject *descr = PyStackRef_AsPyObjectBorrow(*method);
-    if (descr == NULL) {
-        return false;
-    }
-    if (tp_version == 0 ||
-        !_PyType_HasFeature(Py_TYPE(descr), Py_TPFLAGS_METHOD_DESCRIPTOR))
+    if (version != 0 && descr != NULL
+        && _PyType_HasFeature(Py_TYPE(descr), Py_TPFLAGS_METHOD_DESCRIPTOR))
     {
-        PyStackRef_CLEAR(*method);
-        return false;
+        _PyCStackRef getattribute;
+        _PyThreadState_PushCStackRef(ts, &getattribute);
+        // The versions differ if the type was modified between the lookups.
+        bool is_default = (
+            _PyType_LookupStackRefAndVersion(
+                tp, &_Py_ID(__getattribute__), &getattribute.ref) == version
+            && PyStackRef_AsPyObjectBorrow(getattribute.ref)
+                == ts->interp->callable_cache.object__getattribute__);
+        _PyThreadState_PopCStackRef(ts, &getattribute);
+        if (is_default) {
+            return true;
+        }
     }
-    /* Match analyze_descriptor_load() in Python/specialize.c. */
-    _PyCStackRef getattribute_ref;
-    _PyThreadState_PushCStackRef(ts, &getattribute_ref);
-    unsigned int ga_version = _PyType_LookupStackRefAndVersion(
-        tp, &_Py_ID(__getattribute__), &getattribute_ref.ref);
-    PyObject *getattribute =
-        PyStackRef_AsPyObjectBorrow(getattribute_ref.ref);
-    bool is_default =
-        (getattribute != NULL &&
-         getattribute == ts->interp->callable_cache.object__getattribute__ &&
-         ga_version == tp_version);
-    _PyThreadState_PopCStackRef(ts, &getattribute_ref);
-    if (!is_default) {
-        PyStackRef_CLEAR(*method);
-        return false;
-    }
-    return true;
+    PyStackRef_CLEAR(*method);
+    return false;
 }
 
 // Look up a method on `self` by `name`.
@@ -1829,42 +1807,43 @@ _PyObject_GetMethodStackRef(PyThreadState *ts, _PyStackRef *self,
         }
     }
 
-    PyObject *descr = NULL;
-    descrgetfunc f = NULL;
-    getattrofunc getattro = tp->tp_getattro;
-    bool has_getattr_hook = false;
-
-    if (getattro == PyObject_GenericGetAttr && PyUnicode_CheckExact(name)) {
-        _PyType_LookupStackRefAndVersion(tp, name, method);
-        descr = PyStackRef_AsPyObjectBorrow(*method);
-        if (descr != NULL) {
-            if (_PyType_HasFeature(Py_TYPE(descr), Py_TPFLAGS_METHOD_DESCRIPTOR)) {
-                meth_found = 1;
-            }
-            else {
-                f = Py_TYPE(descr)->tp_descr_get;
-                if (f != NULL && PyDescr_IsData(descr)) {
-                    PyObject *value = f(descr, obj, (PyObject *)Py_TYPE(obj));
-                    PyStackRef_CLEAR(*method);
-                    PyStackRef_CLEAR(*self);
-                    if (value != NULL) {
-                        *method = PyStackRef_FromPyObjectSteal(value);
-                        return 0;
-                    }
-                    return -1;
-                }
-            }
-        }
+    bool getattr_hook = (tp->tp_getattro == _Py_slot_tp_getattr_hook
+                         && PyUnicode_CheckExact(name)
+                         && lookup_method_with_getattr_hook(ts, tp, name, method));
+    if (getattr_hook) {
+        // `*method` is already set.
     }
-    else if (getattro == _Py_slot_tp_getattr_hook) {
-        if (!lookup_hook_class_method(ts, tp, name, method)) {
-            return method_via_getattr(obj, name, self, method);
+    else if (tp->tp_getattro != PyObject_GenericGetAttr || !PyUnicode_CheckExact(name)) {
+        PyObject *res = PyObject_GetAttr(obj, name);
+        PyStackRef_CLEAR(*self);
+        if (res != NULL) {
+            *method = PyStackRef_FromPyObjectSteal(res);
+            return 0;
         }
-        has_getattr_hook = true;
-        meth_found = 1;
+        return -1;
     }
     else {
-        return method_via_getattr(obj, name, self, method);
+        _PyType_LookupStackRefAndVersion(tp, name, method);
+    }
+    PyObject *descr = PyStackRef_AsPyObjectBorrow(*method);
+    descrgetfunc f = NULL;
+    if (descr != NULL) {
+        if (_PyType_HasFeature(Py_TYPE(descr), Py_TPFLAGS_METHOD_DESCRIPTOR)) {
+            meth_found = 1;
+        }
+        else {
+            f = Py_TYPE(descr)->tp_descr_get;
+            if (f != NULL && PyDescr_IsData(descr)) {
+                PyObject *value = f(descr, obj, (PyObject *)Py_TYPE(obj));
+                PyStackRef_CLEAR(*method);
+                PyStackRef_CLEAR(*self);
+                if (value != NULL) {
+                    *method = PyStackRef_FromPyObjectSteal(value);
+                    return 0;
+                }
+                return -1;
+            }
+        }
     }
     PyObject *dict, *attr;
     if ((tp->tp_flags & Py_TPFLAGS_INLINE_VALUES) &&
@@ -1892,14 +1871,13 @@ _PyObject_GetMethodStackRef(PyThreadState *ts, _PyStackRef *self,
         assert(PyUnicode_CheckExact(name));
         int found = _PyDict_GetMethodStackRef((PyDictObject *)dict, name, method);
         if (found < 0) {
-            if (has_getattr_hook && PyErr_ExceptionMatches(PyExc_AttributeError)) {
-                PyErr_Clear();
-            }
-            else {
+            // Like _PyObject_GenericGetAttrWithDict(..., suppress=1).
+            if (!getattr_hook || !PyErr_ExceptionMatches(PyExc_AttributeError)) {
                 PyStackRef_CLEAR(*method);
                 PyStackRef_CLEAR(*self);
                 return -1;
             }
+            PyErr_Clear();
         }
         else if (found) {
             PyStackRef_CLEAR(*self);

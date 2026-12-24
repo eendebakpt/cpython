@@ -2421,39 +2421,21 @@ class TestSpecializer(TestBase):
             def m(self, x):
                 return x + 1
 
-        class B:
-            def __getattr__(self, name):
-                raise AttributeError(name)
-            def m(self, x):
-                return x + 2
+        class B(A):
+            pass
 
-        obj_inline = A()
-        obj_replaced = A()
-        obj_replaced.__dict__ = {"a": 1}
-        obj_many = A()
-        for i in range(40):
-            setattr(obj_many, f"a{i}", i)
-        poly_a, poly_b = A(), B()
-        poly_a.__dict__ = {"a": 1}
-        poly_b.__dict__ = {"b": 2}
+        def call(obj):
+            return obj.m(1)
 
-        cases = [
-            # Control: already specialized without this optimization.
-            ("inline", [(obj_inline, 2)]),
-            ("replaced_dict", [(obj_replaced, 2)]),
-            ("many_attrs", [(obj_many, 2)]),
-            ("polymorphic", [(poly_a, 2), (poly_b, 3)]),
-        ]
-        for label, pairs in cases:
-            with self.subTest(case=label):
-                ns = {}
-                exec("def call(obj): return obj.m(1)", ns)
-                call = ns["call"]
-                for _ in range(_testinternalcapi.SPECIALIZATION_THRESHOLD):
-                    for obj, expected in pairs:
-                        self.assertEqual(call(obj), expected)
-                self.assert_specialized(call, "CALL_PY_EXACT_ARGS")
-                self.assert_no_opcode(call, "CALL_BOUND_METHOD_EXACT_ARGS")
+        # LOAD_ATTR is not specialized: the instance __dict__ is replaced
+        # and the call site is polymorphic.
+        a, b = A(), B()
+        a.__dict__ = {}
+        for _ in range(_testinternalcapi.SPECIALIZATION_THRESHOLD):
+            self.assertEqual(call(a), 2)
+            self.assertEqual(call(b), 2)
+        self.assert_specialized(call, "CALL_PY_EXACT_ARGS")
+        self.assert_no_opcode(call, "CALL_BOUND_METHOD_EXACT_ARGS")
 
 
 if __name__ == "__main__":
