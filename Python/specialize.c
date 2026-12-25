@@ -2982,6 +2982,20 @@ _Py_Specialize_Resume(_Py_CODEUNIT *instr, PyThreadState *tstate, _PyInterpreter
                 return;
             }
         }
+#if _Py_TAIL_CALL_INTERP && !defined(_Py_TIER2)
+        // PEP 853: count function entries for the registered JIT.
+        uint16_t threshold = tstate->interp->pyjit.function_threshold;
+        if (threshold != 0 &&
+            (instr->op.arg & RESUME_OPARG_LOCATION_MASK) == RESUME_AT_FUNC_START)
+        {
+            PyCodeObject *co = _PyFrame_GetCode(frame);
+            if ((co->co_flags & (CO_GENERATOR | CO_COROUTINE | CO_ASYNC_GENERATOR)) == 0) {
+                specialize(instr, RESUME_CHECK_JIT);
+                instr[1].cache = threshold;
+                return;
+            }
+        }
+#endif
         specialize(instr, RESUME_CHECK);
         return;
     }

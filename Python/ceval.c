@@ -1121,6 +1121,19 @@ stop_tracing_and_jit(PyThreadState *tstate, _PyInterpreterFrame *frame)
 #define DO_NOT_OPTIMIZE_INTERP_LOOP
 #endif
 
+#if _Py_TAIL_CALL_INTERP
+// PEP 853: the dispatch table that new frames start with, see
+// PyJIT_SetDefaultDispatchTable().
+#  ifdef _Py_TIER2
+#    define PYJIT_INITIAL_DISPATCH_TABLE(tstate) instruction_funcptr_handler_table
+#  else
+#    define PYJIT_INITIAL_DISPATCH_TABLE(tstate) \
+        ((tstate)->interp->pyjit.default_dispatch_table != NULL \
+            ? (tstate)->interp->pyjit.default_dispatch_table \
+            : (const void *)instruction_funcptr_handler_table)
+#  endif
+#endif
+
 #ifdef DO_NOT_OPTIMIZE_INTERP_LOOP
 #  pragma optimize("t", off)
 /* This setting is reversed below following _PyEval_EvalFrameDefault */
@@ -1130,6 +1143,108 @@ stop_tracing_and_jit(PyThreadState *tstate, _PyInterpreterFrame *frame)
 #include "opcode_targets.h"
 #include "generated_cases.c.h"
 #endif
+
+#if _Py_TAIL_CALL_INTERP && !defined(Py_STATS) && !defined(_Py_TIER2)
+
+/* PEP 853: transfer of control between machine code, custom opcode handlers
+ * and the interpreter. All of these functions must be tail called. */
+
+// The control transfer functions take two uintptr_t where the opcode
+// handlers take the dispatch table and the oparg. Both are passed in the
+// same registers, so the handlers are called through this type.
+typedef PyObject *(Py_PRESERVE_NONE_CC *pyjit_transfer_func)(
+    _PyInterpreterFrame *, _PyStackRef *, PyThreadState *, _Py_CODEUNIT *,
+    uintptr_t, uintptr_t);
+
+#define PYJIT_DISPATCH(TABLE_TO_RUN, TABLE_TO_CONTINUE, OPCODE, OPARG) \
+    Py_MUSTTAIL return ((pyjit_transfer_func)(void (*)(void))( \
+        ((py_tail_call_funcptr *)(TABLE_TO_RUN))[OPCODE]))( \
+            frame, stack_pointer, tstate, next_instr, \
+            (uintptr_t)(TABLE_TO_CONTINUE), (uintptr_t)(OPARG))
+
+static inline const void *
+pyjit_dispatch_table(PyInterpreterState *interp, uintptr_t id)
+{
+    if (id == Py_DEFAULT_INTERPRETER_DISPATCH_TABLE_ID) {
+        return instruction_funcptr_handler_table;
+    }
+    assert(id <= (uintptr_t)interp->pyjit.num_dispatch_tables);
+    return interp->pyjit.dispatch_tables[id];
+}
+
+// The prototype does not track a per-thread "current" dispatch table: it is
+// the table that the interpreter starts new frames with.
+static inline const void *
+pyjit_current_table(PyInterpreterState *interp)
+{
+    const void *table = interp->pyjit.default_dispatch_table;
+    return table != NULL ? table : instruction_funcptr_handler_table;
+}
+
+const py_opcode_handler *
+_PyJIT_GetDispatchTable(PyInterpreterState *interp, int ID)
+{
+    if (ID < 0 || ID > interp->pyjit.num_dispatch_tables) {
+        return NULL;
+    }
+    return (const py_opcode_handler *)pyjit_dispatch_table(interp, ID);
+}
+
+Py_PRESERVE_NONE_CC PyObject *
+PyJIT_ReenterInterpreter(_PyInterpreterFrame *frame, _PyStackRef *stack_pointer,
+                         PyThreadState *tstate, _Py_CODEUNIT *next_instr,
+                         uintptr_t progress, uintptr_t Py_UNUSED(ignore))
+{
+    const void *table = pyjit_current_table(tstate->interp);
+    int opcode = next_instr->op.code;
+    int oparg = next_instr->op.arg;
+    if (opcode == ENTER_EXECUTOR && progress == 0) {
+        // Execute the instruction that the machine code replaced, so that
+        // progress is made before machine code is entered again.
+        PyJITCodeObject *jit_code = (PyJITCodeObject *)
+            _PyFrame_GetCode(frame)->co_executors->executors[oparg];
+        opcode = _PyJIT_CODE_OPCODE(jit_code);
+        oparg = _PyJIT_CODE_OPARG(jit_code);
+    }
+    PYJIT_DISPATCH(table, table, opcode, oparg);
+}
+
+Py_PRESERVE_NONE_CC PyObject *
+PyJIT_Raise(_PyInterpreterFrame *frame, _PyStackRef *stack_pointer,
+            PyThreadState *tstate, _Py_CODEUNIT *where,
+            PyObject *exception, uintptr_t Py_UNUSED(ignore))
+{
+    const void *table = pyjit_current_table(tstate->interp);
+    _PyErr_SetRaisedException(tstate, exception);
+    frame->instr_ptr = where;
+    // The exception handler expects next_instr to be after the instruction.
+    typedef PyObject *(Py_PRESERVE_NONE_CC *raise_func)(
+        _PyInterpreterFrame *, _PyStackRef *, PyThreadState *, _Py_CODEUNIT *,
+        PyObject *, uintptr_t);
+    Py_MUSTTAIL return ((raise_func)(void (*)(void))_TAIL_CALL_error)(
+        frame, stack_pointer, tstate, where + 1, (PyObject *)table, 0);
+}
+
+Py_PRESERVE_NONE_CC PyObject *
+PyJIT_SwitchDispatchTable(_PyInterpreterFrame *frame, _PyStackRef *stack_pointer,
+                          PyThreadState *tstate, _Py_CODEUNIT *next_instr,
+                          uintptr_t dispatch_table_id, uintptr_t Py_UNUSED(ignore))
+{
+    const void *table = pyjit_dispatch_table(tstate->interp, dispatch_table_id);
+    PYJIT_DISPATCH(table, table, next_instr->op.code, next_instr->op.arg);
+}
+
+Py_PRESERVE_NONE_CC PyObject *
+PyJIT_RunOneInstruction(_PyInterpreterFrame *frame, _PyStackRef *stack_pointer,
+                        PyThreadState *tstate, _Py_CODEUNIT *next_instr,
+                        uintptr_t dispatch_table_id, uintptr_t oparg)
+{
+    PyInterpreterState *interp = tstate->interp;
+    const void *table = pyjit_dispatch_table(interp, dispatch_table_id);
+    PYJIT_DISPATCH(table, pyjit_current_table(interp), next_instr->op.code, oparg);
+}
+
+#endif  // PEP 853
 
 
 _PyStackRef
@@ -1365,7 +1480,7 @@ _PyEval_EvalFrameDefault(PyThreadState *tstate, _PyInterpreterFrame *frame, int 
 #   if Py_STATS
         return _TAIL_CALL_error(frame, stack_pointer, tstate, next_instr, instruction_funcptr_handler_table, 0, lastopcode);
 #   else
-        return _TAIL_CALL_error(frame, stack_pointer, tstate, next_instr, instruction_funcptr_handler_table, 0);
+        return _TAIL_CALL_error(frame, stack_pointer, tstate, next_instr, PYJIT_INITIAL_DISPATCH_TABLE(tstate), 0);
 #   endif
 #else
         goto error;
@@ -1376,7 +1491,7 @@ _PyEval_EvalFrameDefault(PyThreadState *tstate, _PyInterpreterFrame *frame, int 
 #   if Py_STATS
         return _TAIL_CALL_start_frame(frame, NULL, tstate, NULL, instruction_funcptr_handler_table, 0, lastopcode);
 #   else
-        return _TAIL_CALL_start_frame(frame, NULL, tstate, NULL, instruction_funcptr_handler_table, 0);
+        return _TAIL_CALL_start_frame(frame, NULL, tstate, NULL, PYJIT_INITIAL_DISPATCH_TABLE(tstate), 0);
 #   endif
 #else
     goto start_frame;

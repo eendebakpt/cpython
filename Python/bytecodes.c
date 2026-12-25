@@ -26,6 +26,7 @@
 #include "pycore_object.h"        // _PyObject_GC_TRACK()
 #include "pycore_opcode_metadata.h"  // uop names
 #include "pycore_opcode_utils.h"  // MAKE_FUNCTION_*
+#include "pycore_pyjit.h"         // _PyJIT_CallTrigger()
 #include "pycore_pyatomic_ft_wrappers.h" // FT_ATOMIC_*
 #include "pycore_pyerrors.h"      // _PyErr_GetRaisedException()
 #include "pycore_pystate.h"       // _PyInterpreterState_GET()
@@ -3486,6 +3487,14 @@ dummy_func(
         #if ENABLE_SPECIALIZATION
             if (this_instr->op.code == JUMP_BACKWARD) {
                 uint8_t desired = tstate->interp->jit ? JUMP_BACKWARD_JIT : JUMP_BACKWARD_NO_JIT;
+            #if _Py_TAIL_CALL_INTERP && !defined(_Py_TIER2)
+                // PEP 853: count back edges for the registered JIT.
+                uint16_t threshold = tstate->interp->pyjit.back_edge_threshold;
+                if (threshold != 0) {
+                    desired = JUMP_BACKWARD_JIT;
+                    this_instr[1].cache = threshold;
+                }
+            #endif
                 FT_ATOMIC_STORE_UINT8_RELAXED(this_instr->op.code, desired);
                 // Need to re-dispatch so the warmup counter isn't off by one:
                 next_instr = this_instr;
@@ -3519,6 +3528,18 @@ dummy_func(
             }
             else {
                 ADVANCE_ADAPTIVE_COUNTER(this_instr[1].counter);
+            }
+        #elif _Py_TAIL_CALL_INTERP
+            // PEP 853: a plain counter; zero means that counting is off.
+            uint16_t pyjit_count = this_instr[1].cache;
+            if (pyjit_count != 0) {
+                pyjit_count--;
+                if (pyjit_count == 0) {
+                    pyjit_count = _PyJIT_CallTrigger(
+                        tstate, frame, this_instr,
+                        this_instr->op.code == RESUME_CHECK_JIT);
+                }
+                this_instr[1].cache = pyjit_count;
             }
         #endif
         }
@@ -3603,6 +3624,12 @@ dummy_func(
             assert(executor != tstate->interp->cold_executor);
             tstate->jit_exit = NULL;
             TIER1_TO_TIER2(executor);
+            #elif _Py_TAIL_CALL_INTERP
+            // PEP 853: tail call the machine code attached by PyJIT_AttachCode()
+            PyCodeObject *code = _PyFrame_GetCode(frame);
+            PyJITCodeObject *jit_code = (PyJITCodeObject *)code->co_executors->executors[oparg & 255];
+            next_instr = this_instr;
+            PYJIT_ENTER_MACHINE_CODE(jit_code);
             #else
             Py_FatalError("ENTER_EXECUTOR is not supported in this build");
             #endif /* _Py_TIER2 */

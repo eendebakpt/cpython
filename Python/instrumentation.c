@@ -14,6 +14,7 @@
 #include "pycore_optimizer.h"     // _PyExecutorObject
 #include "pycore_pyatomic_ft_wrappers.h" // FT_ATOMIC_STORE_UINTPTR_RELEASE()
 #include "pycore_pystate.h"       // _PyInterpreterState_GET()
+#include "pycore_pyjit.h"          // _PyJIT_ClearCode()
 #include "pycore_runtime_structs.h" // _PyCoMonitoringData
 #include "pycore_tuple.h"         // _PyTuple_FromArraySteal()
 
@@ -647,10 +648,18 @@ _Py_GetBaseCodeUnit(PyCodeObject *code, int i)
         return inst;
     }
     if (opcode == ENTER_EXECUTOR) {
+#ifdef _Py_TIER2
         _PyExecutorObject *exec = code->co_executors->executors[inst.op.arg];
         opcode = _PyOpcode_Deopt[exec->vm_data.opcode];
         inst.op.code = opcode;
         inst.op.arg = exec->vm_data.oparg;
+#else
+        // PEP 853: machine code attached with PyJIT_AttachCode()
+        PyJITCodeObject *jit_code = (PyJITCodeObject *)code->co_executors->executors[inst.op.arg];
+        opcode = _PyOpcode_Deopt[_PyJIT_CODE_OPCODE(jit_code)];
+        inst.op.code = opcode;
+        inst.op.arg = _PyJIT_CODE_OPARG(jit_code);
+#endif
         assert(inst.op.code < MIN_SPECIALIZED_OPCODE);
         return inst;
     }
@@ -1826,6 +1835,8 @@ force_instrument_lock_held(PyCodeObject *code, PyInterpreterState *interp)
         _PyCode_Clear_Executors(code);
     }
     _Py_Executors_InvalidateDependency(interp, code, 1);
+#else
+    _PyJIT_ClearCode(code);
 #endif
     int code_len = (int)Py_SIZE(code);
     /* Exit early to avoid creating instrumentation

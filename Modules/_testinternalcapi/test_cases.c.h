@@ -6210,6 +6210,12 @@
             assert(executor != tstate->interp->cold_executor);
             tstate->jit_exit = NULL;
             TIER1_TO_TIER2(executor);
+            #elif _Py_TAIL_CALL_INTERP
+
+            PyCodeObject *code = _PyFrame_GetCode(frame);
+            PyJITCodeObject *jit_code = (PyJITCodeObject *)code->co_executors->executors[oparg & 255];
+            next_instr = this_instr;
+            PYJIT_ENTER_MACHINE_CODE(jit_code);
             #else
             Py_FatalError("ENTER_EXECUTOR is not supported in this build");
             #endif /* _Py_TIER2 */
@@ -8476,6 +8482,14 @@
                 #if ENABLE_SPECIALIZATION
                 if (this_instr->op.code == JUMP_BACKWARD) {
                     uint8_t desired = tstate->interp->jit ? JUMP_BACKWARD_JIT : JUMP_BACKWARD_NO_JIT;
+                    #if _Py_TAIL_CALL_INTERP && !defined(_Py_TIER2)
+
+                    uint16_t threshold = tstate->interp->pyjit.back_edge_threshold;
+                    if (threshold != 0) {
+                        desired = JUMP_BACKWARD_JIT;
+                        this_instr[1].cache = threshold;
+                    }
+                    #endif
                     FT_ATOMIC_STORE_UINT8_RELAXED(this_instr->op.code, desired);
                     next_instr = this_instr;
                     DISPATCH_SAME_OPARG();
@@ -8551,6 +8565,21 @@
                 }
                 else {
                     ADVANCE_ADAPTIVE_COUNTER(this_instr[1].counter);
+                }
+                #elif _Py_TAIL_CALL_INTERP
+
+                uint16_t pyjit_count = this_instr[1].cache;
+                if (pyjit_count != 0) {
+                    pyjit_count--;
+                    if (pyjit_count == 0) {
+                        assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                        _PyFrame_StackPointerValidate(frame);
+                        pyjit_count = _PyJIT_CallTrigger(
+                            tstate, frame, this_instr,
+                            this_instr->op.code == RESUME_CHECK_JIT);
+                        _PyFrame_StackPointerInvalidate(frame);
+                    }
+                    this_instr[1].cache = pyjit_count;
                 }
                 #endif
             }
@@ -11462,6 +11491,21 @@
                 }
                 else {
                     ADVANCE_ADAPTIVE_COUNTER(this_instr[1].counter);
+                }
+                #elif _Py_TAIL_CALL_INTERP
+
+                uint16_t pyjit_count = this_instr[1].cache;
+                if (pyjit_count != 0) {
+                    pyjit_count--;
+                    if (pyjit_count == 0) {
+                        _PyFrame_SetStackPointer(frame, stack_pointer);
+                        _PyFrame_StackPointerValidate(frame);
+                        pyjit_count = _PyJIT_CallTrigger(
+                            tstate, frame, this_instr,
+                            this_instr->op.code == RESUME_CHECK_JIT);
+                        _PyFrame_StackPointerInvalidate(frame);
+                    }
+                    this_instr[1].cache = pyjit_count;
                 }
                 #endif
             }

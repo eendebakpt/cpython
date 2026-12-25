@@ -10,6 +10,7 @@
 #include "pycore_object_deferred.h" // _PyObject_SetDeferredRefcount()
 #include "pycore_optimizer.h"       // _Py_Executors_InvalidateDependency()
 #include "pycore_pyerrors.h"      // _PyErr_Occurred()
+#include "pycore_pyjit.h"          // PyJITCodeObject
 #include "pycore_setobject.h"     // _PySet_NextEntry()
 #include "pycore_stats.h"
 #include "pycore_weakref.h"       // FT_CLEAR_WEAKREFS()
@@ -144,6 +145,7 @@ _PyFunction_FromConstructor(PyFrameConstructor *constr)
     op->func_annotations = NULL;
     op->func_annotate = NULL;
     op->func_typeparams = NULL;
+    op->func_jit_code = NULL;
     op->vectorcall = _PyFunction_Vectorcall;
     op->func_version = FUNC_VERSION_UNSET;
     // NOTE: functions created via FrameConstructor do not use deferred
@@ -222,6 +224,7 @@ PyFunction_NewWithQualName(PyObject *code, PyObject *globals, PyObject *qualname
     op->func_annotations = NULL;
     op->func_annotate = NULL;
     op->func_typeparams = NULL;
+    op->func_jit_code = NULL;
     op->vectorcall = _PyFunction_Vectorcall;
     op->func_version = FUNC_VERSION_UNSET;
     if (((code_obj->co_flags & CO_NESTED) == 0) ||
@@ -1193,6 +1196,15 @@ func_clear(PyObject *self)
         _Py_DECREF_BUILTINS(builtins);
     }
     Py_CLEAR(op->func_module);
+    if (op->func_jit_code != NULL) {
+        // PEP 853: the function goes away, so does the attachment.
+        PyJITCodeObject *jit_code = (PyJITCodeObject *)op->func_jit_code;
+        op->func_jit_code = NULL;
+        op->vectorcall = _PyFunction_Vectorcall;
+        jit_code->vm_use1[0] = _PyJIT_ATTACHED_NONE;
+        jit_code->vm_use2 = NULL;
+        Py_DECREF(jit_code);
+    }
     Py_CLEAR(op->func_defaults);
     Py_CLEAR(op->func_kwdefaults);
     Py_CLEAR(op->func_doc);
@@ -1255,6 +1267,7 @@ func_traverse(PyObject *self, visitproc visit, void *arg)
     Py_VISIT(f->func_annotations);
     Py_VISIT(f->func_annotate);
     Py_VISIT(f->func_typeparams);
+    Py_VISIT(f->func_jit_code);
     Py_VISIT(f->func_qualname);
     return 0;
 }

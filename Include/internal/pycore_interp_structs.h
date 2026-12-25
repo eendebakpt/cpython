@@ -1010,6 +1010,20 @@ struct _is {
     bool jit;
     bool compiling;
 
+    // PEP 853: state of the external JIT API
+    struct _pyjit_api_state {
+        const char *name;
+        uint16_t function_threshold;   // zero unless a JIT is registered
+        uint16_t back_edge_threshold;  // zero unless a JIT is registered
+        bool registered;
+        bool branch_counters;
+        void *function_trigger;
+        void *back_edge_trigger;
+        int num_dispatch_tables;       // not counting the built-in table
+        const void *dispatch_tables[8];
+        const void *default_dispatch_table;  // NULL: the built-in table
+    } pyjit;
+
     // Optimization configuration (thresholds and flags for JIT and interpreter)
     _PyOptimizationConfig opt_config;
     _PyBloomFilter *executor_blooms;             // Contiguous bloom filter array

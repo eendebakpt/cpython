@@ -457,6 +457,14 @@ _PyFrame_SetStackPointer(frame, stack_pointer)
 
 /* Tier-switching macros. */
 
+/* PEP 853: enter machine code attached with PyJIT_AttachCode().
+ * The machine code has the py_jit_entry signature; its last two arguments
+ * are documented as undefined, so the handler's own are passed along. */
+#define PYJIT_ENTER_MACHINE_CODE(JIT_CODE) \
+    do { \
+        Py_MUSTTAIL return ((py_tail_call_funcptr)(JIT_CODE)->machine_code)(TAIL_CALL_ARGS); \
+    } while (0)
+
 #define TIER1_TO_TIER2(EXECUTOR)                        \
 do {                                                   \
     OPT_STAT_INC(traces_executed);                     \

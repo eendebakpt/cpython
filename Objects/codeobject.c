@@ -13,6 +13,7 @@
 #include "pycore_optimizer.h"     // _Py_ExecutorDetach
 #include "pycore_pymem.h"         // _PyMem_FreeDelayed()
 #include "pycore_pystate.h"       // _PyInterpreterState_GET()
+#include "pycore_pyjit.h"          // _PyJIT_ClearCode()
 #include "pycore_setobject.h"     // _PySet_NextEntry()
 #include "pycore_tuple.h"         // _PyTuple_ITEMS()
 #include "pycore_unicodeobject.h" // _PyUnicode_InternImmortal()
@@ -2427,6 +2428,8 @@ code_dealloc(PyObject *self)
     if (co->co_executors != NULL) {
         clear_executors(co);
     }
+#else
+    _PyJIT_ClearCode(co);
 #endif
 
     Py_XDECREF(co->co_consts);
