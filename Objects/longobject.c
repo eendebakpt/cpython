@@ -39,7 +39,7 @@ class int "PyObject *" "&PyLong_Type"
 
 // Forward declarations
 static PyLongObject* long_neg(PyLongObject *v);
-static PyLongObject *x_divrem(PyLongObject *, PyLongObject *, PyLongObject **);
+static PyLongObject *x_divrem(PyLongObject *, PyLongObject *, PyLongObject **, int);
 static PyObject* long_long(PyObject *v);
 static PyObject* long_lshift_int64(PyLongObject *a, int64_t shiftby);
 
@@ -3364,7 +3364,7 @@ long_divrem(PyLongObject *a, PyLongObject *b,
         }
     }
     else {
-        z = x_divrem(a, b, prem);
+        z = x_divrem(a, b, prem, 0);
         *prem = maybe_small_long(*prem);
         if (z == NULL)
             return -1;
@@ -3418,7 +3418,7 @@ long_rem(PyLongObject *a, PyLongObject *b, PyLongObject **prem)
     }
     else {
         /* Slow path using divrem. */
-        Py_XDECREF(x_divrem(a, b, prem));
+        Py_XDECREF(x_divrem(a, b, prem, 0));
         *prem = maybe_small_long(*prem);
         if (*prem == NULL)
             return -1;
@@ -3435,15 +3435,23 @@ long_rem(PyLongObject *a, PyLongObject *b, PyLongObject **prem)
 }
 
 /* Unsigned int division with remainder -- the algorithm.  The arguments v1
-   and w1 should satisfy 2 <= _PyLong_DigitCount(w1) <= _PyLong_DigitCount(v1). */
+   and w1 should satisfy 2 <= _PyLong_DigitCount(w1) <= _PyLong_DigitCount(v1).
+
+   If prem is NULL only the quotient is computed: no int object is created
+   for the remainder.  In that case, if round_up is true the quotient is
+   rounded up instead of down, that is 1 is added if the remainder is not
+   zero. */
 
 static PyLongObject *
-x_divrem(PyLongObject *v1, PyLongObject *w1, PyLongObject **prem)
+x_divrem(PyLongObject *v1, PyLongObject *w1, PyLongObject **prem,
+         int round_up)
 {
-    PyLongObject *w, *a;
+    PyLongObject *w = NULL, *a;
     /* v is only used in this function: avoid a heap allocation if it is
-       small. */
+       small.  The same holds for the shifted divisor if the remainder is
+       not needed. */
     _Py_SCRATCH_DECLARE(digit, v, 16);
+    _Py_SCRATCH_DECLARE(digit, wtmp, 16);
     Py_ssize_t i, k, size_v, size_w;
     int d;
     digit wm1, wm2, carry, q, r, vtop, *v0, *vk, *w0, *ak;
@@ -3461,24 +3469,32 @@ x_divrem(PyLongObject *v1, PyLongObject *w1, PyLongObject **prem)
     size_v = _PyLong_DigitCount(v1);
     size_w = _PyLong_DigitCount(w1);
     assert(size_v >= size_w && size_w >= 2); /* Assert checks by div() */
+    assert(prem != NULL || !PyErr_Occurred());
+    assert(prem == NULL || !round_up);
     if (_Py_SCRATCH_ALLOC(v, size_v+1) == NULL) {
-        *prem = NULL;
-        return NULL;
+        goto error;
     }
-    w = long_alloc(size_w);
-    if (w == NULL) {
-        _Py_SCRATCH_FREE(v);
-        *prem = NULL;
-        return NULL;
+    if (prem != NULL) {
+        w = long_alloc(size_w);
+        if (w == NULL) {
+            goto error;
+        }
+        w0 = w->long_value.ob_digit;
+    }
+    else {
+        if (_Py_SCRATCH_ALLOC(wtmp, size_w) == NULL) {
+            goto error;
+        }
+        w0 = wtmp;
     }
 
     /* normalize: shift w1 left so that its top digit is >= PyLong_BASE/2.
        shift v1 left by the same amount.  Results go into w and v. */
     d = PyLong_SHIFT - bit_length_digit(w1->long_value.ob_digit[size_w-1]);
-    carry = v_lshift(w->long_value.ob_digit, w1->long_value.ob_digit, size_w, d);
+    carry = v_lshift(w0, w1->long_value.ob_digit, size_w, d);
     assert(carry == 0);
     carry = v_lshift(v, v1->long_value.ob_digit, size_v, d);
-    if (carry != 0 || v[size_v-1] >= w->long_value.ob_digit[size_w-1]) {
+    if (carry != 0 || v[size_v-1] >= w0[size_w-1]) {
         v[size_v] = carry;
         size_v++;
     }
@@ -3487,16 +3503,14 @@ x_divrem(PyLongObject *v1, PyLongObject *w1, PyLongObject **prem)
        at most (and usually exactly) k = size_v - size_w digits. */
     k = size_v - size_w;
     assert(k >= 0);
-    a = long_alloc(k);
+    /* Rounding up can carry into one more digit. */
+    a = long_alloc(k + round_up);
     if (a == NULL) {
-        Py_DECREF(w);
-        _Py_SCRATCH_FREE(v);
-        *prem = NULL;
-        return NULL;
+        goto error;
     }
     a->long_value.ob_digit[0] = 0;
+    a->long_value.ob_digit[k + round_up - (k + round_up > 0)] = 0;
     v0 = v;
-    w0 = w->long_value.ob_digit;
     wm1 = w0[size_w-1];
     wm2 = w0[size_w-2];
     for (vk = v0+k, ak = a->long_value.ob_digit + k; vk-- > v0;) {
@@ -3505,10 +3519,7 @@ x_divrem(PyLongObject *v1, PyLongObject *w1, PyLongObject **prem)
 
         SIGCHECK({
                 Py_DECREF(a);
-                Py_DECREF(w);
-                _Py_SCRATCH_FREE(v);
-                *prem = NULL;
-                return NULL;
+                goto error;
             });
 
         /* estimate quotient digit q; may overestimate by 1 (rare) */
@@ -3561,13 +3572,38 @@ x_divrem(PyLongObject *v1, PyLongObject *w1, PyLongObject **prem)
         *--ak = q;
     }
 
-    /* unshift remainder; we reuse w to store the result */
-    carry = v_rshift(w0, v0, size_w, d);
-    assert(carry==0);
+    if (prem == NULL) {
+        if (round_up) {
+            /* The remainder is zero iff the shifted remainder is zero. */
+            for (i = 0; i < size_w && v0[i] == 0; ++i) {
+            }
+            if (i < size_w) {
+                ak = a->long_value.ob_digit;
+                while (++*ak == PyLong_BASE) {
+                    *ak++ = 0;
+                }
+                assert(ak <= a->long_value.ob_digit + k);
+            }
+        }
+        _Py_SCRATCH_FREE(wtmp);
+    }
+    else {
+        /* unshift remainder; we reuse w to store the result */
+        carry = v_rshift(w0, v0, size_w, d);
+        assert(carry==0);
+        *prem = long_normalize(w);
+    }
     _Py_SCRATCH_FREE(v);
-
-    *prem = long_normalize(w);
     return long_normalize(a);
+
+  error:
+    Py_XDECREF(w);
+    _Py_SCRATCH_FREE(v);
+    _Py_SCRATCH_FREE(wtmp);
+    if (prem != NULL) {
+        *prem = NULL;
+    }
+    return NULL;
 }
 
 /* For a nonzero PyLong a, express a in the form x * 2**e, with 0.5 <=
@@ -4771,10 +4807,57 @@ large_floor_div(PyLongObject *a, PyLongObject *b)
         }
     }
 
-    if (l_divmod(a, b, &div, NULL) < 0) {
+    /* General case: compute the quotient of the absolute values, rounded
+       up if the signs differ, without creating the remainder. */
+    if (size_b == 0) {
+        PyErr_SetString(PyExc_ZeroDivisionError, "division by zero");
         return NULL;
     }
-    return (PyObject *)div;
+    int negative = _PyLong_IsNegative(a) != _PyLong_IsNegative(b);
+    if (size_a < size_b) {
+        /* |a| < |b| */
+        return PyLong_FromLong(-(negative && size_a != 0));
+    }
+    if (size_b == 1) {
+        digit rem;
+        div = divrem1(a, b->long_value.ob_digit[0], &rem);
+        if (div == NULL) {
+            return NULL;
+        }
+        if (negative && rem != 0) {
+            /* The divisor is at least 2, so the quotient plus 1 fits in
+               the size_a digits allocated by divrem1(). */
+            Py_ssize_t size = _PyLong_DigitCount(div);
+            digit *p = div->long_value.ob_digit, *end = p + size;
+            while (p < end && ++*p == PyLong_BASE) {
+                *p++ = 0;
+            }
+            if (p == end) {
+                assert(size < size_a);
+                *p = 1;
+                _PyLong_SetSignAndDigitCount(div, 1, size + 1);
+            }
+        }
+    }
+    else {
+#if WITH_PYLONG_MODULE
+        if (size_b > 300 && (size_a - size_b) > 150) {
+            /* See comments in l_divmod(). */
+            if (pylong_int_divmod(a, b, &div, NULL) < 0) {
+                return NULL;
+            }
+            return (PyObject *)div;
+        }
+#endif
+        div = x_divrem(a, b, NULL, negative);
+        if (div == NULL) {
+            return NULL;
+        }
+    }
+    if (negative) {
+        _PyLong_FlipSign(div);
+    }
+    return (PyObject *)maybe_small_long(div);
 }
 
 static PyObject *
@@ -5002,7 +5085,7 @@ long_true_divide(PyObject *v, PyObject *w)
     }
     else {
         PyLongObject *div, *rem;
-        div = x_divrem(x, b, &rem);
+        div = x_divrem(x, b, &rem, 0);
         Py_SETREF(x, div);
         if (x == NULL)
             goto error;
