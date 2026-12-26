@@ -4739,20 +4739,65 @@ l_mod(PyLongObject *v, PyLongObject *w, PyLongObject **pmod)
     return 0;
 }
 
+/* Floor division for longs that are not both single-digit longs.
+   Not inlined to keep long_div() fast for single-digit longs. */
+static Py_NO_INLINE PyObject *
+large_floor_div(PyLongObject *a, PyLongObject *b)
+{
+    Py_ssize_t size_a = _PyLong_DigitCount(a);
+    Py_ssize_t size_b = _PyLong_DigitCount(b);
+    PyLongObject *div;
+
+    if (size_a >= 2 && (size_b == size_a || size_b == size_a - 1)) {
+        /* Try to find the quotient with a single division of the leading
+           digits.  With n = size_a - 2 and B = PyLong_BASE**n let
+
+               |a| = x * B + a0, 0 <= a0 < B
+               |b| = y * B + b0, 0 <= b0 < B
+               q, r = divmod(x, y)
+
+           |a| // |b| can't be greater than q, because t * |b| <= |a| implies
+           t * y <= x for every integer t.  It is equal to q if
+
+               |a| - q * |b| = r * B + a0 - q * b0 >= (r - q) * B + q
+
+           is not negative, which is certain if r >= q or n = 0.  If the
+           quotient is small then r < q is very unlikely.
+
+           In both cases this remainder is 0 if and only if r is 0, because
+           q and r can't both be 0. */
+        twodigits x = ((twodigits)a->long_value.ob_digit[size_a-1]
+                       << PyLong_SHIFT) | a->long_value.ob_digit[size_a-2];
+        twodigits y = b->long_value.ob_digit[size_b-1];
+        if (size_b == size_a) {
+            y = (y << PyLong_SHIFT) | b->long_value.ob_digit[size_b-2];
+        }
+        twodigits q = x / y;
+        twodigits r = x % y;
+        if (r >= q || size_a == 2) {
+            stwodigits z = (stwodigits)q;
+            if (!_PyLong_SameSign(a, b)) {
+                z = -z - (r != 0);  /* round down */
+            }
+            return (PyObject *)_PyLong_FromSTwoDigits(z);
+        }
+    }
+
+    if (l_divmod(a, b, &div, NULL) < 0) {
+        return NULL;
+    }
+    return (PyObject *)div;
+}
+
 static PyObject *
 long_div(PyObject *a, PyObject *b)
 {
-    PyLongObject *div;
-
     CHECK_BINOP(a, b);
 
     if (_PyLong_DigitCount((PyLongObject*)a) == 1 && _PyLong_DigitCount((PyLongObject*)b) == 1) {
         return fast_floor_div((PyLongObject*)a, (PyLongObject*)b);
     }
-
-    if (l_divmod((PyLongObject*)a, (PyLongObject*)b, &div, NULL) < 0)
-        div = NULL;
-    return (PyObject *)div;
+    return large_floor_div((PyLongObject*)a, (PyLongObject*)b);
 }
 
 /* PyLong/PyLong -> float, with correctly rounded result. */
