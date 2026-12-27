@@ -357,6 +357,19 @@ def _get_charset_prefix(pattern, flags):
         return charset
     return None
 
+def _is_anchored_at_line_start(pattern, flags):
+    # check if the pattern unconditionally starts with a multiline "^",
+    # possibly nested in groups
+    while pattern.data:
+        op, av = pattern.data[0]
+        if op is AT:
+            return av is AT_BEGINNING and bool(flags & SRE_FLAG_MULTILINE)
+        if op is not SUBPATTERN:
+            break
+        group, add_flags, del_flags, pattern = av
+        flags = _combine_flags(flags, add_flags, del_flags)
+    return False
+
 def _compile_info(code, pattern, flags):
     # internal: compile an info block.  in the current version,
     # this contains min/max pattern width, and an optional literal
@@ -364,8 +377,11 @@ def _compile_info(code, pattern, flags):
     lo, hi = pattern.getwidth()
     if hi > MAXCODE:
         hi = MAXCODE
+    mask = 0
+    if _is_anchored_at_line_start(pattern, flags):
+        mask = SRE_INFO_AT_BEGINNING_LINE
     if lo == 0:
-        code.extend([INFO, 4, 0, lo, hi])
+        code.extend([INFO, 4, mask, lo, hi])
         return
     # look for a literal prefix
     prefix = []
@@ -391,9 +407,8 @@ def _compile_info(code, pattern, flags):
     emit(INFO)
     skip = len(code); emit(0)
     # literal flag
-    mask = 0
     if prefix:
-        mask = SRE_INFO_PREFIX
+        mask = mask | SRE_INFO_PREFIX
         if prefix_skip is None and got_all:
             mask = mask | SRE_INFO_LITERAL
     elif charset:

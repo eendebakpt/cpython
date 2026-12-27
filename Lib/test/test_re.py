@@ -2116,6 +2116,82 @@ class ReTests(unittest.TestCase):
         self.checkPatternError('($)?(?(1)|(?i)' + upper_char + ')', msg, 10)
 
 
+    def test_match_anchored_at_line_start(self):
+        # Patterns which unconditionally start with a multiline "^" are
+        # flagged in the info block and rejected early by match().
+        from re._compiler import _code
+        from re._constants import SRE_INFO_AT_BEGINNING_LINE
+        def is_flagged(pattern, flags=0):
+            p = re._parser.parse(pattern, flags)
+            code = _code(p, flags)
+            return bool(code[2] & SRE_INFO_AT_BEGINNING_LINE)
+
+        for pattern in (r'(?m)^a', r'(?m)^', r'(?m)^\s*', r'(?m)(^a)',
+                        r'(?m)((?:^)a)', r'(?m:^a)', r'(?m:^)a',
+                        r'(?m)^a|^b', r'(?m)(?i:^a)'):
+            with self.subTest(pattern=pattern):
+                self.assertTrue(is_flagged(pattern))
+        self.assertTrue(is_flagged(r'^a', re.MULTILINE))
+        self.assertTrue(is_flagged(br'^a', re.MULTILINE))
+        for pattern in (r'^a', r'(?m)\Aa', r'(?m)a^', r'(?m)a', r'(?m)',
+                        r'(?m)^a|b', r'(?m)(^a|b)', r'(?m)(?:^)?a',
+                        r'(?m)(?:^a)*', r'(?m)(?=^)a', r'(?m)()^a',
+                        r'(?m)(?-m:^a)', r'(?m)$^a', r'(?m)\b^a'):
+            with self.subTest(pattern=pattern):
+                self.assertFalse(is_flagged(pattern))
+
+        for string in ('ab\nab\n\nab', 'ab\n\u20acab\n\nab',
+                       'ab\n\U0001f600ab\n\nab', b'ab\nab\n\nab',
+                       bytearray(b'ab\nab\n\nab'), memoryview(b'ab\nab\n\nab')):
+            isbytes = not isinstance(string, str)
+            conv = (lambda x: x.encode()) if isbytes else (lambda x: x)
+            line_starts = {0} | {i + 1 for i in range(len(string))
+                                 if string[i:i+1] == conv('\n')}
+            for pattern in r'^(a?)', r'(^)(a?)', r'(?:(^a?))', r'^':
+                p = re.compile(conv(pattern), re.MULTILINE)
+                self.assertTrue(is_flagged(conv(pattern), re.MULTILINE))
+                # an equivalent pattern which is not flagged
+                ref = re.compile(conv(pattern.replace('^', '(?:^|(?!))')),
+                                 re.MULTILINE)
+                self.assertFalse(is_flagged(ref.pattern, re.MULTILINE))
+                for pos in range(len(string) + 2):
+                    for endpos in (pos - 1, pos, pos + 1, len(string)):
+                        with self.subTest(string=string, pattern=pattern,
+                                          pos=pos, endpos=endpos):
+                            for meth in 'match', 'fullmatch', 'search':
+                                m = getattr(p, meth)(string, pos, endpos)
+                                m2 = getattr(ref, meth)(string, pos, endpos)
+                                self.assertEqual(m and m.span(),
+                                                 m2 and m2.span())
+                            m = p.match(string, pos, endpos)
+                            if endpos >= pos and pos <= len(string):
+                                self.assertEqual(m is not None,
+                                                 pos in line_starts)
+                            if m:
+                                self.assertEqual(m.start(), pos)
+                                self.assertEqual(m.span(m.lastindex or 0)[1],
+                                                 m.end())
+
+        p = re.compile(r'^(a)', re.MULTILINE)
+        # A slice is a new string: its start is the beginning of a line.
+        self.assertIsNone(p.match('ba', 1))
+        self.assertEqual(p.match('ba'[1:]).span(), (0, 1))
+        # search() and friends still scan for the next line start.
+        self.assertEqual(p.search('ba\nab', 1).span(), (3, 4))
+        self.assertEqual(p.findall('ba\nab\nab', 1), ['a', 'a'])
+        self.assertEqual(p.sub('x', 'ba\nab\nab'), 'ba\nxb\nxb')
+        self.assertEqual(p.split('ba\nab'), ['ba\n', 'a', 'b'])
+        self.assertEqual([m.span() for m in p.finditer('ab\nab')],
+                         [(0, 1), (3, 4)])
+        scanner = p.scanner('ab\nab')
+        self.assertEqual(scanner.match().span(), (0, 1))
+        self.assertIsNone(scanner.match())
+        self.assertIsNone(scanner.match())
+        scanner = p.scanner('ab\nab', 1)
+        self.assertIsNone(scanner.match())
+        scanner = p.scanner('ab\nab', 1)
+        self.assertEqual(scanner.search().span(), (3, 4))
+
     def test_dollar_matches_twice(self):
         r"""Test that $ does not include \n
         $ matches the end of string, and just before the terminating \n"""

@@ -922,6 +922,14 @@ sre_match(SRE_STATE* state, SRE_CODE* pattern)
     if (state->ptr > state->end) {
         return 0;
     }
+    /* Fast reject: the pattern can only match at the beginning of a line. */
+    if (pattern[0] == SRE_OP_INFO
+        && (pattern[2] & SRE_INFO_AT_BEGINNING_LINE)
+        && state->ptr != state->beginning
+        && !SRE_IS_LINEBREAK(PyUnicode_READ(state->charsize, state->ptr, -1)))
+    {
+        return 0;
+    }
     if (state->charsize == 1)
         return sre_ucs1_match(state, pattern, 1);
     if (state->charsize == 2)
@@ -2259,7 +2267,8 @@ _validate_inner(SRE_CODE *code, SRE_CODE *end, Py_ssize_t groups)
                 /* Check that only valid flags are present */
                 if ((flags & ~(SRE_INFO_PREFIX |
                                SRE_INFO_LITERAL |
-                               SRE_INFO_CHARSET)) != 0)
+                               SRE_INFO_CHARSET |
+                               SRE_INFO_AT_BEGINNING_LINE)) != 0)
                     FAIL;
                 /* PREFIX and CHARSET are mutually exclusive */
                 if ((flags & SRE_INFO_PREFIX) &&

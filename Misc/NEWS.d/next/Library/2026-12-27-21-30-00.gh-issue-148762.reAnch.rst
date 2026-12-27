@@ -1,0 +1,3 @@
+Speed up :meth:`re.Pattern.match` and :meth:`re.Pattern.fullmatch` for
+patterns that start with ``^`` in :const:`~re.MULTILINE` mode when the
+match is attempted at a position that is not at the beginning of a line.
