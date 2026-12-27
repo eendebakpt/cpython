@@ -52,6 +52,50 @@ enum { zmij_nonfinite_exp = INT_MAX };
 zmij_decimal zmij_to_decimal(double value);
 zmij_decimal zmij_to_decimal_f(float value);
 
+// Floating-point formatting style. Values match zmij::format.
+typedef enum {
+  zmij_format_scientific = 1,
+  zmij_format_fixed = 2,
+  zmij_format_general = 3,
+} zmij_format;
+
+// The decimal digits of a number rounded to a requested precision:
+// (negative ? -1 : 1) * d.ddd * pow(10, lead_exp), where d.ddd are the
+// num_digits characters at digits ('0'..'9', most significant first, not
+// null-terminated) with the decimal point after the first one. If lead_exp is
+// zmij_nonfinite_exp then the number is a NaN or an infinity and num_digits is
+// zero.
+typedef struct zmij_big_decimal {
+  const char* digits;  // points into the buffer passed to zmij_to_decimal_big
+  int num_digits;
+  int lead_exp;  // decimal exponent of digits[0]
+  bool negative;
+} zmij_big_decimal;
+
+// Buffer size for zmij_to_decimal_big.
+enum { zmij_big_decimal_buffer_size = 808 };
+
+/// Converts `value` into decimal digits correctly rounded (ties to even) the
+/// way zmij_write_scientific, zmij_write_fixed and zmij_write_general round
+/// for the same `precision`, as digits rather than text: `precision` digits
+/// after the first one (scientific), `precision` digits after the decimal
+/// point (fixed) or `precision` significant digits (general). There is no
+/// upper limit on `precision`. It must be nonnegative, and at least 1 for the
+/// general format, except that a negative fixed precision rounds to a multiple
+/// of 10**-precision.
+///
+/// The digits may end in zeros and are not padded when the exact value is
+/// shorter than the precision. Zero and values that round to zero give the
+/// single digit 0 with lead_exp 0. `buffer` must hold
+/// zmij_big_decimal_buffer_size characters. A float is exact as a double, so
+/// there is no separate float function. Usage:
+///   char buffer[zmij_big_decimal_buffer_size];
+///   zmij_big_decimal dec =
+///       zmij_to_decimal_big(buffer, 1234.5678, 2, zmij_format_fixed);
+///   // dec.digits == "123457", dec.num_digits == 6, dec.lead_exp == 3
+zmij_big_decimal zmij_to_decimal_big(char* buffer, double value, int precision,
+                                     zmij_format format);
+
 enum {
   // Minimum buffer sizes for zmij_write and zmij_write_f.
   zmij_float_buffer_size = 17,
