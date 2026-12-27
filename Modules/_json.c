@@ -239,6 +239,29 @@ ascii_escape_unicode(PyObject *pystr)
 }
 
 static int
+write_unescaped(PyUnicodeWriter *pub_writer, PyObject *pystr)
+{
+    /* Write pystr between double quotes, reserving the space only once */
+    _PyUnicodeWriter *writer = (_PyUnicodeWriter *)pub_writer;
+    Py_ssize_t size = PyUnicode_GET_LENGTH(pystr) + 2;
+    Py_UCS4 maxchar = PyUnicode_MAX_CHAR_VALUE(pystr);
+
+    if (_PyUnicodeWriter_Prepare(writer, size, maxchar) < 0) {
+        return -1;
+    }
+    PyUnicode_WRITE(writer->kind, writer->data, writer->pos, '"');
+    writer->pos++;
+    // gh-148241: Avoid PyUnicodeWriter_WriteStr() which calls str(obj)
+    // on str subclasses
+    if (_PyUnicodeWriter_WriteStr(writer, pystr) < 0) {
+        return -1;
+    }
+    PyUnicode_WRITE(writer->kind, writer->data, writer->pos, '"');
+    writer->pos++;
+    return 0;
+}
+
+static int
 write_escaped_ascii(PyUnicodeWriter *writer, PyObject *pystr)
 {
     Py_ssize_t input_chars;
@@ -256,16 +279,8 @@ write_escaped_ascii(PyUnicodeWriter *writer, PyObject *pystr)
 
     if (output_size == input_chars + 2) {
         /* No need to escape anything */
-        if (PyUnicodeWriter_WriteChar(writer, '"') < 0) {
-            return -1;
-        }
-        // gh-148241: Avoid PyUnicodeWriter_WriteStr() which calls str(obj)
-        // on str subclasses
         assert(PyUnicode_IS_ASCII(pystr));
-        if (PyUnicodeWriter_WriteASCII(writer, input, input_chars) < 0) {
-            return -1;
-        }
-        return PyUnicodeWriter_WriteChar(writer, '"');
+        return write_unescaped(writer, pystr);
     }
 
     PyObject *rval = ascii_escape_unicode_and_size(input, kind, input_chars, output_size);
@@ -400,15 +415,7 @@ write_escaped_unicode(PyUnicodeWriter *writer, PyObject *pystr)
 
     if (output_size == input_chars + 2) {
         /* No need to escape anything */
-        if (PyUnicodeWriter_WriteChar(writer, '"') < 0) {
-            return -1;
-        }
-        // gh-148241: Avoid PyUnicodeWriter_WriteStr() which calls str(obj)
-        // on str subclasses
-        if (_PyUnicodeWriter_WriteStr((_PyUnicodeWriter*)writer, pystr) < 0) {
-            return -1;
-        }
-        return PyUnicodeWriter_WriteChar(writer, '"');
+        return write_unescaped(writer, pystr);
     }
 
     PyObject *rval = escape_unicode_and_size(input, kind, maxchar, input_chars, output_size);
