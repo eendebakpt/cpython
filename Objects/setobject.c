@@ -2609,6 +2609,14 @@ _PySet_Contains(PySetObject *so, PyObject *key)
     return set_contains_entry(so, key, hash);
 }
 
+int
+_PySet_ContainsKnownHash(PySetObject *so, PyObject *key, Py_hash_t hash)
+{
+    assert(so);
+    assert(hash != -1);
+    return set_contains_entry(so, key, hash);
+}
+
 static int
 set_contains(PyObject *self, PyObject *key)
 {

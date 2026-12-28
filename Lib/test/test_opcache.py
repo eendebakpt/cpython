@@ -1760,6 +1760,29 @@ class TestSpecializer(TestBase):
         self.assert_specialized(contains_op_set, "CONTAINS_OP_SET")
         self.assert_no_opcode(contains_op_set, "CONTAINS_OP")
 
+        def contains_op_set_str(container, missing):
+            for _ in range(_testinternalcapi.SPECIALIZATION_THRESHOLD):
+                self.assertTrue("a" in container)
+                self.assertFalse(missing in container)
+                self.assertTrue(missing not in container)
+
+        # A string whose hash is not cached yet.
+        contains_op_set_str({"a", "b"}, "".join(["x", "y", "z"]))
+        self.assert_specialized(contains_op_set_str, "CONTAINS_OP_SET_STR")
+        self.assert_no_opcode(contains_op_set_str, "CONTAINS_OP")
+        contains_op_set_str(frozenset({"a", 1}), "c")
+        self.assert_specialized(contains_op_set_str, "CONTAINS_OP_SET_STR")
+
+        # Another type of key or of container deoptimizes.
+        class Str(str):
+            pass
+        contains_op_set_str({"a", "b"}, Str("c"))
+        contains_op_set_str({"a", "b"}, 1)
+        contains_op_set_str({"a": 1}, "c")
+        contains_op_set_str(["a"], "c")
+        with self.assertRaises(TypeError):
+            contains_op_set_str({"a"}, [])
+
     @cpython_only
     @requires_specialization
     def test_send_with(self):

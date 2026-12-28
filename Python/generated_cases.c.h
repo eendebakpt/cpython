@@ -5611,8 +5611,8 @@
             PREDICTED_CONTAINS_OP:;
             _Py_CODEUNIT* const this_instr = next_instr - 2;
             (void)this_instr;
-            _PyStackRef right;
             _PyStackRef left;
+            _PyStackRef right;
             _PyStackRef b;
             _PyStackRef l;
             _PyStackRef r;
@@ -5620,6 +5620,7 @@
             // _SPECIALIZE_CONTAINS_OP
             {
                 right = stack_pointer[-1];
+                left = stack_pointer[-2];
                 uint16_t counter = read_u16(&this_instr[1].cache);
                 (void)counter;
                 #if ENABLE_SPECIALIZATION
@@ -5627,7 +5628,7 @@
                     next_instr = this_instr;
                     _PyFrame_SetStackPointer(frame, stack_pointer);
                     _PyFrame_StackPointerValidate(frame);
-                    _Py_Specialize_ContainsOp(right, next_instr);
+                    _Py_Specialize_ContainsOp(left, right, next_instr);
                     _PyFrame_StackPointerInvalidate(frame);
                     DISPATCH_SAME_OPARG();
                 }
@@ -5637,7 +5638,6 @@
             }
             // _CONTAINS_OP
             {
-                left = stack_pointer[-2];
                 PyObject *left_o = PyStackRef_AsPyObjectBorrow(left);
                 PyObject *right_o = PyStackRef_AsPyObjectBorrow(right);
                 _PyFrame_SetStackPointer(frame, stack_pointer);

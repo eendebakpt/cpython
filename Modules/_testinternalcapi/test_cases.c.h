@@ -5611,8 +5611,8 @@
             PREDICTED_CONTAINS_OP:;
             _Py_CODEUNIT* const this_instr = next_instr - 2;
             (void)this_instr;
-            _PyStackRef right;
             _PyStackRef left;
+            _PyStackRef right;
             _PyStackRef b;
             _PyStackRef l;
             _PyStackRef r;
@@ -5620,6 +5620,7 @@
             // _SPECIALIZE_CONTAINS_OP
             {
                 right = stack_pointer[-1];
+                left = stack_pointer[-2];
                 uint16_t counter = read_u16(&this_instr[1].cache);
                 (void)counter;
                 #if ENABLE_SPECIALIZATION
@@ -5627,7 +5628,7 @@
                     next_instr = this_instr;
                     _PyFrame_SetStackPointer(frame, stack_pointer);
                     _PyFrame_StackPointerValidate(frame);
-                    _Py_Specialize_ContainsOp(right, next_instr);
+                    _Py_Specialize_ContainsOp(left, right, next_instr);
                     _PyFrame_StackPointerInvalidate(frame);
                     DISPATCH_SAME_OPARG();
                 }
@@ -5637,7 +5638,6 @@
             }
             // _CONTAINS_OP
             {
-                left = stack_pointer[-2];
                 PyObject *left_o = PyStackRef_AsPyObjectBorrow(left);
                 PyObject *right_o = PyStackRef_AsPyObjectBorrow(right);
                 _PyFrame_SetStackPointer(frame, stack_pointer);
@@ -14473,6 +14473,87 @@
                         #endif
                         DTRACE_FUNCTION_ENTRY();
                         LLTRACE_RESUME_FRAME();
+                    }
+                    DISPATCH();
+                }
+                case SWITCH_CASE_CONTAINS_OP_SET_STR: {
+                    // The instruction is as long as its family's generic instruction.
+                    next_instr = this_instr + 1 + INLINE_CACHE_ENTRIES_CONTAINS_OP;
+                    SWITCH_CASE_STATS(SWITCH_CASE_CONTAINS_OP_SET_STR);
+                    static_assert(INLINE_CACHE_ENTRIES_CONTAINS_OP == 1, "incorrect cache size");
+                    _PyStackRef tos;
+                    _PyStackRef nos;
+                    _PyStackRef left;
+                    _PyStackRef right;
+                    _PyStackRef b;
+                    _PyStackRef l;
+                    _PyStackRef r;
+                    _PyStackRef value;
+                    // _GUARD_TOS_ANY_SET
+                    {
+                        tos = stack_pointer[-1];
+                        PyObject *o = PyStackRef_AsPyObjectBorrow(tos);
+                        if (!PyAnySet_CheckExact(o)) {
+                            SWITCH_OP_DEOPT(CONTAINS_OP);
+                        }
+                    }
+                    // _GUARD_NOS_UNICODE
+                    {
+                        nos = stack_pointer[-2];
+                        PyObject *o = PyStackRef_AsPyObjectBorrow(nos);
+                        if (!PyUnicode_CheckExact(o)) {
+                            SWITCH_OP_DEOPT(CONTAINS_OP);
+                        }
+                    }
+                    /* Skip 1 cache entry */
+                    // _CONTAINS_OP_SET_STR
+                    {
+                        right = tos;
+                        left = nos;
+                        PyObject *left_o = PyStackRef_AsPyObjectBorrow(left);
+                        PyObject *right_o = PyStackRef_AsPyObjectBorrow(right);
+                        assert(PyUnicode_CheckExact(left_o));
+                        assert(PyAnySet_CheckExact(right_o));
+                        STAT_INC(CONTAINS_OP, hit);
+                        Py_hash_t hash = FT_ATOMIC_LOAD_SSIZE_RELAXED(
+                            ((PyASCIIObject *)left_o)->hash);
+                        if (hash == -1) {
+                            _PyFrame_SetStackPointer(frame, stack_pointer);
+                            _PyFrame_StackPointerValidate(frame);
+                            hash = PyObject_Hash(left_o);
+                            _PyFrame_StackPointerInvalidate(frame);
+                            assert(hash != -1);
+                        }
+                        _PyFrame_SetStackPointer(frame, stack_pointer);
+                        _PyFrame_StackPointerValidate(frame);
+                        int res = _PySet_ContainsKnownHash((PySetObject *)right_o, left_o, hash);
+                        _PyFrame_StackPointerInvalidate(frame);
+                        if (res < 0) {
+                            JUMP_TO_LABEL(error);
+                        }
+                        b = (res ^ oparg) ? PyStackRef_True : PyStackRef_False;
+                        l = left;
+                        r = right;
+                    }
+                    // _POP_TOP
+                    {
+                        value = r;
+                        stack_pointer[-2] = b;
+                        stack_pointer[-1] = l;
+                        assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                        _PyFrame_StackPointerValidate(frame);
+                        PyStackRef_XCLOSE(value);
+                        _PyFrame_StackPointerInvalidate(frame);
+                    }
+                    // _POP_TOP
+                    {
+                        value = l;
+                        stack_pointer += -1;
+                        ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+                        _PyFrame_SetStackPointer(frame, stack_pointer);
+                        _PyFrame_StackPointerValidate(frame);
+                        PyStackRef_XCLOSE(value);
+                        _PyFrame_StackPointerInvalidate(frame);
                     }
                     DISPATCH();
                 }

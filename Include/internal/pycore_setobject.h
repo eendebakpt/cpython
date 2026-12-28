@@ -29,6 +29,9 @@ PyAPI_FUNC(int) _PySet_Update(PyObject *set, PyObject *iterable);
 PyAPI_DATA(PyObject *) _PySet_Dummy;
 
 PyAPI_FUNC(int) _PySet_Contains(PySetObject *so, PyObject *key);
+// Export for the _testinternalcapi shared extension
+PyAPI_FUNC(int) _PySet_ContainsKnownHash(PySetObject *so, PyObject *key,
+                                         Py_hash_t hash);
 
 // Clears the set without acquiring locks. Used by _PyCode_Fini.
 extern void _PySet_ClearInternal(PySetObject *so);

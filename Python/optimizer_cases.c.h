@@ -3584,6 +3584,22 @@
             break;
         }
 
+        case _CONTAINS_OP_SET_STR: {
+            JitOptRef b;
+            JitOptRef l;
+            JitOptRef r;
+            b = sym_new_not_null(ctx);
+            l = sym_new_not_null(ctx);
+            r = sym_new_not_null(ctx);
+            CHECK_STACK_BOUNDS(1);
+            stack_pointer[-2] = b;
+            stack_pointer[-1] = l;
+            stack_pointer[0] = r;
+            stack_pointer += 1;
+            ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+            break;
+        }
+
         case _CONTAINS_OP_DICT: {
             JitOptRef right;
             JitOptRef left;

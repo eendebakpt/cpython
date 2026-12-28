@@ -3183,7 +3183,8 @@ containsop_fail_kind(PyObject *value) {
 #endif
 
 Py_NO_INLINE void
-_Py_Specialize_ContainsOp(_PyStackRef value_st, _Py_CODEUNIT *instr)
+_Py_Specialize_ContainsOp(_PyStackRef key_st, _PyStackRef value_st,
+                          _Py_CODEUNIT *instr)
 {
     PyObject *value = PyStackRef_AsPyObjectBorrow(value_st);
 
@@ -3194,6 +3195,12 @@ _Py_Specialize_ContainsOp(_PyStackRef value_st, _Py_CODEUNIT *instr)
         return;
     }
     if (PySet_CheckExact(value) || PyFrozenSet_CheckExact(value)) {
+        if (PyUnicode_CheckExact(PyStackRef_AsPyObjectBorrow(key_st))
+            && kind_specialization_enabled())
+        {
+            specialize(instr, CONTAINS_OP_SET_STR);
+            return;
+        }
         specialize(instr, CONTAINS_OP_SET);
         return;
     }

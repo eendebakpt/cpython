@@ -3784,6 +3784,7 @@ dummy_func(
 
         family(CONTAINS_OP, INLINE_CACHE_ENTRIES_CONTAINS_OP) = {
             CONTAINS_OP_SET,
+            CONTAINS_OP_SET_STR,
             CONTAINS_OP_DICT,
         };
 
@@ -3805,7 +3806,7 @@ dummy_func(
             #if ENABLE_SPECIALIZATION
             if (ADAPTIVE_COUNTER_TRIGGERS(counter)) {
                 next_instr = this_instr;
-                _Py_Specialize_ContainsOp(right, next_instr);
+                _Py_Specialize_ContainsOp(left, right, next_instr);
                 DISPATCH_SAME_OPARG();
             }
             OPCODE_DEFERRED_INC(CONTAINS_OP);
@@ -3848,6 +3849,35 @@ dummy_func(
             r = right;
             INPUTS_DEAD();
         }
+
+        // `str in set` and `str in frozenset`: the hash of the string is
+        // usually cached, so it is read from the object instead of calling
+        // PyObject_Hash().
+        op(_CONTAINS_OP_SET_STR, (left, right -- b, l, r)) {
+            PyObject *left_o = PyStackRef_AsPyObjectBorrow(left);
+            PyObject *right_o = PyStackRef_AsPyObjectBorrow(right);
+
+            assert(PyUnicode_CheckExact(left_o));
+            assert(PyAnySet_CheckExact(right_o));
+            STAT_INC(CONTAINS_OP, hit);
+            Py_hash_t hash = FT_ATOMIC_LOAD_SSIZE_RELAXED(
+                ((PyASCIIObject *)left_o)->hash);
+            if (hash == -1) {
+                hash = PyObject_Hash(left_o);
+                assert(hash != -1);
+            }
+            int res = _PySet_ContainsKnownHash((PySetObject *)right_o, left_o, hash);
+            if (res < 0) {
+                ERROR_NO_POP();
+            }
+            b = (res ^ oparg) ? PyStackRef_True : PyStackRef_False;
+            l = left;
+            r = right;
+            INPUTS_DEAD();
+        }
+
+        switch_op macro(CONTAINS_OP_SET_STR) =
+            _GUARD_TOS_ANY_SET + _GUARD_NOS_UNICODE + unused/1 + _CONTAINS_OP_SET_STR + POP_TOP + POP_TOP;
 
         switch_candidate macro(CONTAINS_OP_DICT) = _GUARD_TOS_ANY_DICT + unused/1 + _CONTAINS_OP_DICT + POP_TOP + POP_TOP;
 

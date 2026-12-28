@@ -1537,6 +1537,93 @@ _PyEval_SwitchOp_CALL_PY_GENERAL_AWAITED(PyThreadState *tstate, _PyInterpreterFr
 }
 
 static Py_NO_INLINE _PySwitchOpResult
+_PyEval_SwitchOp_CONTAINS_OP_SET_STR(PyThreadState *tstate, _PyInterpreterFrame *frame,
+    _PyStackRef *stack_pointer, _Py_CODEUNIT *this_instr, int oparg)
+{
+    (void)tstate;
+    (void)oparg;
+    // The instruction is as long as its family's generic instruction.
+    _Py_CODEUNIT *next_instr = this_instr + 1 + INLINE_CACHE_ENTRIES_CONTAINS_OP;
+    SWITCH_CASE_STATS(SWITCH_CASE_CONTAINS_OP_SET_STR);
+    static_assert(INLINE_CACHE_ENTRIES_CONTAINS_OP == 1, "incorrect cache size");
+    _PyStackRef tos;
+    _PyStackRef nos;
+    _PyStackRef left;
+    _PyStackRef right;
+    _PyStackRef b;
+    _PyStackRef l;
+    _PyStackRef r;
+    _PyStackRef value;
+    // _GUARD_TOS_ANY_SET
+    {
+        tos = stack_pointer[-1];
+        PyObject *o = PyStackRef_AsPyObjectBorrow(tos);
+        if (!PyAnySet_CheckExact(o)) {
+            SWITCH_OP_DEOPT_RETURN(CONTAINS_OP);
+        }
+    }
+    // _GUARD_NOS_UNICODE
+    {
+        nos = stack_pointer[-2];
+        PyObject *o = PyStackRef_AsPyObjectBorrow(nos);
+        if (!PyUnicode_CheckExact(o)) {
+            SWITCH_OP_DEOPT_RETURN(CONTAINS_OP);
+        }
+    }
+    /* Skip 1 cache entry */
+    // _CONTAINS_OP_SET_STR
+    {
+        right = tos;
+        left = nos;
+        PyObject *left_o = PyStackRef_AsPyObjectBorrow(left);
+        PyObject *right_o = PyStackRef_AsPyObjectBorrow(right);
+        assert(PyUnicode_CheckExact(left_o));
+        assert(PyAnySet_CheckExact(right_o));
+        STAT_INC(CONTAINS_OP, hit);
+        Py_hash_t hash = FT_ATOMIC_LOAD_SSIZE_RELAXED(
+            ((PyASCIIObject *)left_o)->hash);
+        if (hash == -1) {
+            _PyFrame_SetStackPointer(frame, stack_pointer);
+            _PyFrame_StackPointerValidate(frame);
+            hash = PyObject_Hash(left_o);
+            _PyFrame_StackPointerInvalidate(frame);
+            assert(hash != -1);
+        }
+        _PyFrame_SetStackPointer(frame, stack_pointer);
+        _PyFrame_StackPointerValidate(frame);
+        int res = _PySet_ContainsKnownHash((PySetObject *)right_o, left_o, hash);
+        _PyFrame_StackPointerInvalidate(frame);
+        if (res < 0) {
+            SWITCH_OP_RETURN(NULL);
+        }
+        b = (res ^ oparg) ? PyStackRef_True : PyStackRef_False;
+        l = left;
+        r = right;
+    }
+    // _POP_TOP
+    {
+        value = r;
+        stack_pointer[-2] = b;
+        stack_pointer[-1] = l;
+        assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+        _PyFrame_StackPointerValidate(frame);
+        PyStackRef_XCLOSE(value);
+        _PyFrame_StackPointerInvalidate(frame);
+    }
+    // _POP_TOP
+    {
+        value = l;
+        stack_pointer += -1;
+        ASSERT_WITHIN_STACK_BOUNDS(__FILE__, __LINE__);
+        _PyFrame_SetStackPointer(frame, stack_pointer);
+        _PyFrame_StackPointerValidate(frame);
+        PyStackRef_XCLOSE(value);
+        _PyFrame_StackPointerInvalidate(frame);
+    }
+    SWITCH_OP_DISPATCH();
+}
+
+static Py_NO_INLINE _PySwitchOpResult
 _PyEval_SwitchOp_FOR_ITER_MAP(PyThreadState *tstate, _PyInterpreterFrame *frame,
     _PyStackRef *stack_pointer, _Py_CODEUNIT *this_instr, int oparg)
 {
@@ -1977,6 +2064,7 @@ static _PySwitchOpResult (*const _PySwitchOp_Func[SWITCH_OP_NCASES])(
     [SWITCH_CASE_CALL_LIST_APPEND_UNIQUE] = _PyEval_SwitchOp_CALL_LIST_APPEND_UNIQUE,
     [SWITCH_CASE_CALL_PY_EXACT_ARGS_AWAITED] = _PyEval_SwitchOp_CALL_PY_EXACT_ARGS_AWAITED,
     [SWITCH_CASE_CALL_PY_GENERAL_AWAITED] = _PyEval_SwitchOp_CALL_PY_GENERAL_AWAITED,
+    [SWITCH_CASE_CONTAINS_OP_SET_STR] = _PyEval_SwitchOp_CONTAINS_OP_SET_STR,
     [SWITCH_CASE_FOR_ITER_MAP] = _PyEval_SwitchOp_FOR_ITER_MAP,
     [SWITCH_CASE_STORE_SUBSCR_BYTEARRAY_INT] = _PyEval_SwitchOp_STORE_SUBSCR_BYTEARRAY_INT,
     [SWITCH_CASE_STORE_SUBSCR_LIST_INT_UNIQUE] = _PyEval_SwitchOp_STORE_SUBSCR_LIST_INT_UNIQUE,

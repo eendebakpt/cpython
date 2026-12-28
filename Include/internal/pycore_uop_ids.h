@@ -113,6 +113,7 @@ enum {
     _CONTAINS_OP,
     _CONTAINS_OP_DICT,
     _CONTAINS_OP_SET,
+    _CONTAINS_OP_SET_STR,
     _COPY,
     _COPY_1,
     _COPY_2,
@@ -394,7 +395,7 @@ enum {
     _UNPACK_SEQUENCE_UNIQUE_TWO_TUPLE,
     _YIELD_VALUE,
 };
-#define MAX_UOP_ID 682
+#define MAX_UOP_ID 683
 
 #define _BUILD_INTERPOLATION BUILD_INTERPOLATION
 #define _BUILD_LIST BUILD_LIST
@@ -674,6 +675,7 @@ enum {
     _CONTAINS_OP_r23,
     _CONTAINS_OP_DICT_r23,
     _CONTAINS_OP_SET_r23,
+    _CONTAINS_OP_SET_STR_r23,
     _CONVERT_VALUE_r11,
     _COPY_r01,
     _COPY_1_r02,
@@ -1525,7 +1527,7 @@ enum {
     _WITH_EXCEPT_START_r33,
     _YIELD_VALUE_r11,
 };
-#define MAX_UOP_REGS_ID 1737
+#define MAX_UOP_REGS_ID 1739
 
 #ifdef __cplusplus
 }
