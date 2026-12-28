@@ -518,7 +518,11 @@ class Pool(object):
 
     @staticmethod
     def _wait_for_updates(sentinels, change_notifier, timeout=None):
-        wait(sentinels, timeout=timeout)
+        if sentinels:
+            wait(sentinels, timeout=timeout)
+        else:
+            # ThreadPool: only the notifier can wake us up.
+            change_notifier.get()
         while not change_notifier.empty():
             change_notifier.get()
 
@@ -536,14 +540,9 @@ class Pool(object):
                                outqueue, initializer, initargs,
                                maxtasksperchild, wrap_exception)
 
-            if sentinels:
-                current_sentinels = [*cls._get_worker_sentinels(pool),
-                                     *sentinels]
-                cls._wait_for_updates(current_sentinels, change_notifier)
-            else:
-                # ThreadPool: there are no handles to wait on, and only
-                # the notifier can wake us up.
-                change_notifier.get()
+            current_sentinels = [*cls._get_worker_sentinels(pool), *sentinels]
+
+            cls._wait_for_updates(current_sentinels, change_notifier)
         # send sentinel to stop workers
         taskqueue.put(None)
         util.debug('worker handler exiting')

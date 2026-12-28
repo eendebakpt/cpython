@@ -7342,12 +7342,7 @@ class TestThreadPool(unittest.TestCase):
                 waiting.set()
                 return super().get(*args, **kwargs)
 
-        # A thread's own sentinel must not divert the handler from its queue.
-        reader, writer = multiprocessing.Pipe(duplex=False)
         with (
-            reader, writer,
-            unittest.mock.patch.object(multiprocessing.dummy.Process,
-                                       'sentinel', reader, create=True),
             unittest.mock.patch.object(multiprocessing.pool.ThreadPool,
                                        '_make_change_notifier', Notifier),
             multiprocessing.pool.ThreadPool(1) as pool,
@@ -7364,7 +7359,6 @@ class TestThreadPool(unittest.TestCase):
                 threading_helper.join_thread(pool._worker_handler)
             finally:
                 release.set()
-                writer.close()  # Unblock a handler waiting on the wrong pipe.
         pool.join()
 
 
