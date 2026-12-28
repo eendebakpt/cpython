@@ -11568,6 +11568,10 @@ _PyUnicode_Equal(PyObject *str1, PyObject *str2)
     if (str1 == str2) {
         return 1;
     }
+    // An interned string is unique: two distinct ones are never equal.
+    if (PyUnicode_CHECK_INTERNED(str1) && PyUnicode_CHECK_INTERNED(str2)) {
+        return 0;
+    }
     return unicode_eq(str1, str2);
 }
 
