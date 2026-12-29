@@ -320,6 +320,130 @@ _Py_dg_freedtoa(char *s)
 
 
 /* ---------------------------------------------------------------------- */
+/* Round to a multiple of a power of ten, on Żmij's arithmetic             */
+/* ---------------------------------------------------------------------- */
+
+/* _Py_round_double(x, ndigits) is x rounded to the closest multiple of
+ * 10**-ndigits, ties to even against the exact binary value, and that
+ * decimal rounded to the closest double: the value that
+ * _Py_dg_strtod(_Py_dg_dtoa(x, 3, ndigits)) would give, without the digit
+ * string in between. An overflowing result is an infinity.
+ *
+ * The algorithm is Victor Zverovich's (https://github.com/vitaut/zmij/pull/200).
+ * If the spacing of the doubles around x is above 10**-ndigits, rounding to
+ * decimal and back recovers x. Otherwise the decimal significand
+ * x * 10**ndigits is at most 2**53, so each direction is one 64x128-bit
+ * multiplication by a power of ten from Żmij's table. */
+
+/* 128-bit significands of 10**-323 ... 10**-308, continuing Żmij's
+ * pow10_significands, which starts at 10**-307, downwards. */
+static const uint128 round_pow10_low[16] = {
+    {0x818995ce7aa0e1b2, 0x7343efebd1940993},  // -323
+    {0xa1ebfb4219491a1f, 0x1014ebe6c5f90bf8},  // -322
+    {0xca66fa129f9b60a6, 0xd41a26e077774ef6},  // -321
+    {0xfd00b897478238d0, 0x8920b098955522b4},  // -320
+    {0x9e20735e8cb16382, 0x55b46e5f5d5535b0},  // -319
+    {0xc5a890362fddbc62, 0xeb2189f734aa831d},  // -318
+    {0xf712b443bbd52b7b, 0xa5e9ec7501d523e4},  // -317
+    {0x9a6bb0aa55653b2d, 0x47b233c92125366e},  // -316
+    {0xc1069cd4eabe89f8, 0x999ec0bb696e840a},  // -315
+    {0xf148440a256e2c76, 0xc00670ea43ca250d},  // -314
+    {0x96cd2a865764dbca, 0x380406926a5e5728},  // -313
+    {0xbc807527ed3e12bc, 0xc605083704f5ecf2},  // -312
+    {0xeba09271e88d976b, 0xf7864a44c633682e},  // -311
+    {0x93445b8731587ea3, 0x7ab3ee6afbe0211d},  // -310
+    {0xb8157268fdae9e4c, 0x5960ea05bad82964},  // -309
+    {0xe61acf033d1a45df, 0x6fb92487298e33bd},  // -308
+};
+
+/* floor(log2(10**p)) for -323 <= p <= 323. */
+static inline int
+round_log2_pow10(int p)
+{
+    return (p * 217706) >> 16;
+}
+
+/* A significand of at most 53 bits times the normalized significand of
+ * 10**p rounded upward. */
+static inline uint128
+round_product(uint64_t sig, int p)
+{
+    assert(p >= -323 && p <= 323);
+    uint128 a = p < -307 ? round_pow10_low[p + 323]
+                         : get_pow10_significand(p, &static_data);
+    return umul192_hi128(a.hi, a.lo + 1, sig << 11);
+}
+
+static inline uint64_t
+round_product_even(uint128 product, int shift)
+{
+    assert(shift > 0 && shift <= 64);
+    scaled_value v = {shift == 64 ? 0 : product.hi >> shift,
+                      product.hi << (64 - shift), product.lo};
+    return round_even(v);
+}
+
+/* The bits of the double closest to sig * 10**p, for 0 < sig <= 2**53. */
+static uint64_t
+round_decimal_bits(uint64_t sig, int p)
+{
+    int top = 63 - clz(sig);
+    /* 2**53 is the only possible 54-bit significand. */
+    uint64_t normalized = top == 53 ? sig >> 1 : sig << (52 - top);
+    uint128 product = round_product(normalized, p);
+    int upper = (int)(product.hi >> 63);
+    int exp = top + round_log2_pow10(p) + upper + double_exp_bias;
+    if (exp >= double_exp_mask) {
+        return (uint64_t)double_exp_mask << 52;
+    }
+    int shift = 10 + upper;
+    if (exp <= 0) {
+        /* Round subnormals directly at their final spacing. */
+        shift += 1 - exp;
+        exp = 1;
+    }
+    return ((uint64_t)(exp - 1) << 52) + round_product_even(product, shift);
+}
+
+double
+_Py_round_double(double x, int ndigits)
+{
+    uint64_t bits = double_to_bits(x);
+    int exp = (int)double_get_exp(bits);
+    if (exp == double_exp_mask || ndigits > 323) {
+        return x;
+    }
+    uint64_t sig = double_get_sig(bits);
+    if (exp != 0) {
+        sig |= double_implicit_bit;
+    }
+    if (sig == 0) {
+        return x;
+    }
+
+    uint64_t result = bits & ((uint64_t)1 << 63);
+    if (ndigits >= -308) {
+        int e = (exp == 0 ? 1 : exp) - double_exp_offset;
+        int shift = 10 - e - round_log2_pow10(ndigits);
+        /* Below the smaller adjacent spacing, rounding back recovers x.
+         * At a power of two the predecessor can be twice as close. */
+        if (shift < 10 || (shift == 10 && sig != double_implicit_bit)) {
+            return x;
+        }
+        if (shift <= 64) {
+            uint64_t rounded = round_product_even(
+                round_product(sig, ndigits), shift);
+            if (rounded != 0) {
+                result |= round_decimal_bits(rounded, -ndigits);
+            }
+        }
+    }
+    memcpy(&x, &result, sizeof(x));
+    return x;
+}
+
+
+/* ---------------------------------------------------------------------- */
 /* String -> double, backed by ffc.h                                       */
 /* ---------------------------------------------------------------------- */
 

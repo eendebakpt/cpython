@@ -6,7 +6,7 @@
 #include "Python.h"
 #include "pycore_abstract.h"      // _PyNumber_Index()
 #include "pycore_bitutils.h"      // _Py_bswap16()
-#include "pycore_dtoa.h"          // _Py_dg_dtoa()
+#include "pycore_dtoa.h"          // _Py_round_double()
 #include "pycore_floatobject.h"   // _PyFloat_FormatAdvancedWriter()
 #include "pycore_freelist.h"      // _Py_FREELIST_FREE(), _Py_FREELIST_POP()
 #include "pycore_initconfig.h"    // _PyStatus_OK()
@@ -901,63 +901,19 @@ float___ceil___impl(PyObject *self)
 
 /* double_round: rounds a finite double to the closest multiple of
    10**-ndigits; here ndigits is within reasonable bounds (typically, -308 <=
-   ndigits <= 323).  Returns a Python float, or sets a Python error and
-   returns NULL on failure (OverflowError and memory errors are possible). */
-
-/* version of double_round that uses the correctly-rounded string<->double
-   conversions from Python/floatconv.c */
+   ndigits <= 323).  Returns a Python float, or sets OverflowError and
+   returns NULL if the rounded value is too large for a double. */
 
 static PyObject *
-double_round(double x, int ndigits) {
-
-    double rounded;
-    Py_ssize_t buflen, mybuflen=100;
-    char *buf, *buf_end, shortbuf[100], *mybuf=shortbuf;
-    int decpt, sign;
-    PyObject *result = NULL;
-
-    /* round to a decimal string */
-    buf = _Py_dg_dtoa(x, 3, ndigits, &decpt, &sign, &buf_end);
-    if (buf == NULL) {
-        PyErr_NoMemory();
-        return NULL;
-    }
-
-    /* Get new buffer if shortbuf is too small.  Space needed <= buf_end -
-    buf + 8: (1 extra for '0', 1 for sign, 5 for exp, 1 for '\0').  */
-    buflen = buf_end - buf;
-    if (buflen + 8 > mybuflen) {
-        mybuflen = buflen+8;
-        mybuf = (char *)PyMem_Malloc(mybuflen);
-        if (mybuf == NULL) {
-            PyErr_NoMemory();
-            goto exit;
-        }
-    }
-    /* copy buf to mybuf, adding exponent, sign and leading 0 */
-    PyOS_snprintf(mybuf, mybuflen, "%s0%se%d", (sign ? "-" : ""),
-                  buf, decpt - (int)buflen);
-
-    /* and convert the resulting string back to a double */
-    errno = 0;
-    rounded = _Py_dg_strtod(mybuf, NULL);
-    if (errno == ENOMEM) {
-        PyErr_NoMemory();
-    }
-    else if (errno == ERANGE && fabs(rounded) >= 1.) {
+double_round(double x, int ndigits)
+{
+    double rounded = _Py_round_double(x, ndigits);
+    if (isinf(rounded)) {
         PyErr_SetString(PyExc_OverflowError,
                         "rounded value too large to represent");
+        return NULL;
     }
-    else {
-        result = PyFloat_FromDouble(rounded);
-    }
-
-    /* done computing value;  now clean up */
-    if (mybuf != shortbuf)
-        PyMem_Free(mybuf);
-  exit:
-    _Py_dg_freedtoa(buf);
-    return result;
+    return PyFloat_FromDouble(rounded);
 }
 
 
